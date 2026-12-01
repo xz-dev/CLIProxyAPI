@@ -161,7 +161,7 @@ func (h *GeminiAPIHandler) GeminiHandler(c *gin.Context) {
 
 	modelName := trimmedAction[:colonIdx]
 	method := trimmedAction[colonIdx+1:]
-	rawJSON, errRead := c.GetRawData()
+	rawJSON, errRead := handlers.ReadRawRequestBody(c)
 	if errRead != nil && c.Request != nil && c.Request.Body != nil {
 		if handlers.WriteBodySpoolError(c, errRead) {
 			return
