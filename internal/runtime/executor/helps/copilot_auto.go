@@ -15,9 +15,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 	"github.com/tiktoken-go/tokenizer"
 )
 
@@ -51,13 +54,17 @@ type CopilotAutoPlan struct {
 	firstUser          uuid.UUID
 	parent, requestKey uuid.UUID
 	tools              *copilotToolHistory // Shared by all phases of this user turn.
+	store              *copilotAutoStore
+	replayExisting     bool
 	copilotAutoState
 }
 
 type copilotToolHistory struct {
-	delivered sync.Map // Native and client-visible call IDs.
-	continued atomic.Bool
-	retries   map[uuid.UUID]*copilotToolAttempt // Guarded by the router's tool retry lock.
+	group           uuid.UUID
+	delivered       sync.Map // Native and client-visible call IDs.
+	sharedDelivered map[string]bool
+	continued       atomic.Bool
+	retries         map[uuid.UUID]*copilotToolAttempt // Guarded by the router's tool retry lock.
 }
 
 func (p *CopilotAutoPlan) HasAnsweredTools() bool {
@@ -69,6 +76,9 @@ func (p *CopilotAutoPlan) RepeatsAnsweredTool(format translator.Format, event oj
 	copilotOutputIDs(format, event, func(kind, id string) {
 		if kind == "call:" && !repeated {
 			_, repeated = p.tools.delivered.Load(id)
+			if !repeated && len(p.tools.sharedDelivered) > 0 {
+				repeated = p.tools.sharedDelivered[kvstore.HashKeyPart(id)]
+			}
 		}
 	})
 	return repeated
@@ -99,6 +109,7 @@ func (p *CopilotAutoPlan) NextPhase(index int, handoff string, draftMessages int
 	next := *p
 	next.phase, next.handoff, next.draftMessages = index, handoff, draftMessages
 	next.turn.interaction, next.turn.task, next.replay = uuid.New(), uuid.New(), uuid.New()
+	next.replayExisting = false
 	return &next
 }
 
@@ -175,20 +186,24 @@ func NewCopilotAutoRouter(turns *CopilotTurnLinks) *CopilotAutoRouter {
 // while its parent is current and publishes it only after use succeeds.
 func (r *CopilotAutoRouter) Plan(
 	ctx context.Context, owner, credential, sessionID string, catalog *copilot.Catalog, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
-	countOnly bool, preview *CopilotAutoPlan, commit bool, now func() time.Time,
-	selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error), use func(*CopilotAutoPlan, bool) error,
+	countOnly bool, preview *CopilotAutoPlan, commit, homeMode bool, now func() time.Time,
+	selectModel func(copilot.AutoRequest, *copilot.PlanLookup) (copilot.AutoSelection, error), use func(*CopilotAutoPlan, bool) error,
 ) error {
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	tier := copilot.ModelTier(thinking.ParseSuffix(req.Model).ModelName)
 	ownerScope := copilotOwnerScope(caller, sessionID, tier)
 	scope := uuid.NewSHA1(ownerScope, []byte(credential))
+	var store *copilotAutoStore
+	if homeMode {
+		store = &copilotAutoStore{now: now}
+	}
 	stable := sessionID != ""
 	source := req.Payload
 	var referenced *CopilotAutoPlan
 	switch opts.SourceFormat {
 	case translator.FormatOpenAIResponse, translator.FormatCodex:
 		var err error
-		if source, referenced, err = r.resolveResponseReferences(scope, uuid.Nil, source); err != nil {
+		if source, referenced, err = r.resolveResponseReferences(ctx, store, scope, uuid.Nil, source); err != nil {
 			return err
 		}
 	case translator.FormatGemini:
@@ -204,26 +219,43 @@ func (r *CopilotAutoRouter) Plan(
 	}
 	var previous *CopilotAutoPlan
 	if input.previous != "" {
-		parent := r.response(scope, input.previous)
-		if parent == nil {
-			return copilotAutoHistoryError()
+		parent, err := r.response(ctx, store, scope, input.previous)
+		if err != nil {
+			return err
 		}
 		previous = parent.plan
 	}
 	if input.Initiator == "agent" {
-		if parent := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); parent != nil {
+		parent, err := r.parentPlan(ctx, store, scope, input.history, input.toolResultIDs, input.previous)
+		if err != nil {
+			return err
+		}
+		if parent != nil {
 			if countOnly || parent.selection.ExpiresAt.After(now()) {
 				// Selection has resolved the client's IDs, including name-only Gemini results.
 				toolResult := commit && !countOnly && len(input.toolResultIDs) > 0
+				if store != nil && commit {
+					row, _, errTools := getCopilotKV[copilotSharedTools](ctx, copilotPrivateKey("tools", scope, parent.tools.group))
+					if errTools != nil {
+						return errTools
+					}
+					parent.tools.sharedDelivered = row.Delivered
+					parent.tools.continued.Store(row.Continued)
+					if previous != nil && previous.lastUser == parent.lastUser {
+						parent.recent = previous.recent
+					} else if n := len(input.users); n > 0 && input.users[n-1].digest == parent.lastUser {
+						parent.recent = copilotAutoRecentUsers(input.users)
+					}
+				}
 				if toolResult {
 					parent.tools.continued.Store(true)
 				}
 				return use(parent, toolResult)
 			}
-			return copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "tool turn token expired; resend the full conversation history in a new turn"}
+			return errCopilotTurnExpired
 		}
 		if previous != nil || len(input.toolResultIDs) > 0 {
-			return copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "cannot identify the originating tool turn; resend its call IDs and conversation history"}
+			return errCopilotTurnMissing
 		}
 	}
 
@@ -259,7 +291,7 @@ func (r *CopilotAutoRouter) Plan(
 		return ctx.Err()
 	}
 	active := state.active
-	if active != nil && active.turn.scope != scope {
+	if active != nil && (active.turn.scope != scope || (active.store != nil) != homeMode) {
 		active = nil
 	}
 	if previous != nil {
@@ -270,7 +302,7 @@ func (r *CopilotAutoRouter) Plan(
 	if countOnly {
 		return use(active, false)
 	}
-	if plan, ok := r.requests.Get(requestKey); ok {
+	if plan, ok := r.requests.Get(requestKey); ok && (plan.store != nil) == homeMode {
 		if !plan.selection.ExpiresAt.After(now()) {
 			return copilot.AutoSelectionError{Status: http.StatusBadRequest, Detail: "turn token expired; submit a new user turn"}
 		}
@@ -301,12 +333,17 @@ func (r *CopilotAutoRouter) Plan(
 	if plan == nil && requestKey != uuid.Nil && state.pending != nil && state.pending.requestKey == requestKey {
 		plan = state.pending
 	}
-	if plan == nil || plan.turn.scope != scope || plan.parent != parent || !plan.ValidAt(now()) {
+	if plan == nil || (plan.store != nil) != homeMode || plan.turn.scope != scope || plan.parent != parent || !plan.ValidAt(now()) {
 		var err error
-		plan, err = active.advance(tier, input, users, scope, stable, now, selectModel)
+		requestID := logging.GetRequestID(ctx)
+		if requestID == "" {
+			requestID = metadataString(opts.Metadata, cliproxyexecutor.RequestIDMetadataKey)
+		}
+		plan, err = active.advance(requestID, tier, input, users, scope, stable, now, selectModel)
 		if err != nil {
 			return err
 		}
+		plan.store = store
 		if plan.Step().Role == "draft" {
 			plan.originalTrailing = len(fusionHistory(source, opts.SourceFormat)) - input.users[len(input.users)-1].index - 1
 		}
@@ -346,17 +383,19 @@ func (r *CopilotAutoRouter) Plan(
 	return nil
 }
 
-func (r *CopilotAutoRouter) parentPlan(scope, history uuid.UUID, calls []string, previous string) *CopilotAutoPlan {
-	for _, id := range calls {
-		if id == "" {
-			return nil
+func (r *CopilotAutoRouter) parentPlan(ctx context.Context, store *copilotAutoStore, scope, history uuid.UUID, calls []string, previous string) (*CopilotAutoPlan, error) {
+	if store != nil {
+		binding, err := store.parent(ctx, scope, history, calls, previous)
+		if err != nil || binding.Interaction == uuid.Nil {
+			return nil, err
 		}
+		return store.plan(ctx, scope, binding.Interaction)
 	}
 	if parent, ok := r.turns.turnForCalls(scope, history, calls, previous); ok {
 		plan, _ := r.plans.Get(parent.interaction)
-		return plan
+		return plan, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func copilotAutoRequestKey(scope uuid.UUID, stable bool, input CopilotTurnInput, opts cliproxyexecutor.Options) uuid.UUID {
@@ -374,7 +413,7 @@ func copilotAutoRequestKey(scope uuid.UUID, stable bool, input CopilotTurnInput,
 	return uuid.Nil
 }
 
-func (active *CopilotAutoPlan) advance(tier string, input CopilotTurnInput, users []copilotAutoUser, scope uuid.UUID, stable bool, now func() time.Time, selectModel func(copilot.AutoRequest) (copilot.AutoSelection, error)) (*CopilotAutoPlan, error) {
+func (active *CopilotAutoPlan) advance(requestID, tier string, input CopilotTurnInput, users []copilotAutoUser, scope uuid.UUID, stable bool, now func() time.Time, selectModel func(copilot.AutoRequest, *copilot.PlanLookup) (copilot.AutoSelection, error)) (*CopilotAutoPlan, error) {
 	// Every response keeps the policy and user window at its own branch tip.
 	var s copilotAutoState
 	if active != nil {
@@ -389,67 +428,85 @@ func (active *CopilotAutoPlan) advance(tier string, input CopilotTurnInput, user
 		session = uuid.New()
 	}
 	var selection *copilot.AutoSelection
-	switch {
-	case tier != copilot.Balance:
-		candidate, err := selectModel(copilot.AutoRequest{SessionID: session.String(), Tier: tier, Prompt: users[len(users)-1].text})
+	if tier == copilot.Balance && fresh && (s.remaining > 0 || (s.anchor == nil && active.selection.RL.StateToken == "")) {
+		selection = active.selection
+		s.remaining = max(0, s.remaining-1)
+		s.turnsSinceAnchor = turns
+	} else {
+		request := copilot.AutoRequest{SessionID: session.String(), Tier: tier}
+		if tier != copilot.Balance {
+			request.Prompt = users[len(users)-1].text
+		} else {
+			request.Fusion = true
+			window := copilotAutoHistoryWindow
+			if active != nil && active.selection.RL.StateToken != "" {
+				request.RL.StateToken = active.selection.RL.StateToken
+				if !fresh && s.remaining > 0 {
+					advance := false
+					request.RL.Advance = &advance
+				}
+			} else if s.anchor != nil {
+				currentWindow := s.window
+				request.Drift = &copilot.AutoDrift{Intent: "drift_check", TurnsSinceAnchor: turns, SkipWindow: &currentWindow, Anchor: s.anchor}
+				window = s.policy.ContextWindow
+			} else {
+				request.Drift = &copilot.AutoDrift{Intent: "anchor"}
+			}
+			request.Prompt, request.HasImage = copilotAutoPrompt(users, window)
+		}
+		var lookup *copilot.PlanLookup
+		var started time.Time
+		if requestID != "" && log.IsLevelEnabled(log.DebugLevel) {
+			lookup = &copilot.PlanLookup{}
+			started = time.Now()
+		}
+		candidate, err := selectModel(request, lookup)
+		var driftDistance *float64
+		if lookup != nil && lookup.Attempts > 0 {
+			elapsed := time.Since(started)
+			defer func() {
+				logCopilotPlanLookup(requestID, request, *lookup, elapsed, &candidate, selection, driftDistance, err)
+			}()
+		}
 		if err != nil {
 			return nil, err
 		}
 		selection = &candidate
-	case fresh && (s.remaining > 0 || (s.anchor == nil && active.selection.RL.StateToken == "")):
-		selection = active.selection
-		s.remaining = max(0, s.remaining-1)
-		s.turnsSinceAnchor = turns
-	default:
-		request := copilot.AutoRequest{SessionID: session.String(), Tier: tier, Fusion: true}
-		window := copilotAutoHistoryWindow
-		if active != nil && active.selection.RL.StateToken != "" {
-			request.RL.StateToken = active.selection.RL.StateToken
-			if !fresh && s.remaining > 0 {
-				advance := false
-				request.RL.Advance = &advance
+		if tier == copilot.Balance {
+			s.policy = candidate.Policy
+			if fresh && request.Drift != nil && request.Drift.Intent == "drift_check" && candidate.RL.StateToken == "" && candidate.Scores != nil &&
+				active.selection.ExpiresAt.After(now().Add(copilotAutoRefreshLead)) {
+				distance := candidate.Policy.DriftDistance(*s.anchor, *candidate.Scores)
+				driftDistance = &distance
 			}
-		} else if s.anchor != nil {
-			currentWindow := s.window
-			request.Drift = &copilot.AutoDrift{Intent: "drift_check", TurnsSinceAnchor: turns, SkipWindow: &currentWindow, Anchor: s.anchor}
-			window = s.policy.ContextWindow
-		} else {
-			request.Drift = &copilot.AutoDrift{Intent: "anchor"}
-		}
-		request.Prompt, request.HasImage = copilotAutoPrompt(users, window)
-		candidate, err := selectModel(request)
-		if err != nil {
-			return nil, err
-		}
-		s.policy = candidate.Policy
-		if fresh && request.Drift != nil && request.Drift.Intent == "drift_check" && candidate.RL.StateToken == "" && candidate.Scores != nil &&
-			active.selection.ExpiresAt.After(now().Add(copilotAutoRefreshLead)) && !candidate.Policy.Escalates(*s.anchor, *candidate.Scores) {
-			selection = active.selection
-			// The current window is the next interval to skip. A stable
-			// check advertises the expanded window at the following lookup.
-			s.remaining, s.turnsSinceAnchor = s.window, turns
-			expanded := float64(s.window) * s.policy.BackoffCoefficient
-			s.window = s.policy.MaxSkip
-			if expanded < float64(s.window) {
-				s.window = int(expanded)
-			}
-		} else {
-			selection = &candidate
-			s.window, s.remaining, s.turnsSinceAnchor = 0, 0, 0
-			s.anchor = candidate.Scores
-			if candidate.RL.StateToken != "" {
-				s.anchor = nil
-				s.remaining = candidate.RL.SkipTurns
-			} else if s.anchor != nil {
-				s.window, s.remaining = candidate.Policy.InitialSkip, candidate.Policy.AnchorSkip
+			if driftDistance != nil && *driftDistance < candidate.Policy.EscalateThreshold {
+				selection = active.selection
+				// The current window is the next interval to skip. A stable
+				// check advertises the expanded window at the following lookup.
+				s.remaining, s.turnsSinceAnchor = s.window, turns
+				expanded := float64(s.window) * s.policy.BackoffCoefficient
+				s.window = s.policy.MaxSkip
+				if expanded < float64(s.window) {
+					s.window = int(expanded)
+				}
+			} else {
+				s.window, s.remaining, s.turnsSinceAnchor = 0, 0, 0
+				s.anchor = candidate.Scores
+				if candidate.RL.StateToken != "" {
+					s.anchor = nil
+					s.remaining = candidate.RL.SkipTurns
+				} else if s.anchor != nil {
+					s.window, s.remaining = candidate.Policy.InitialSkip, candidate.Policy.AnchorSkip
+				}
 			}
 		}
 	}
 
 	turn := CopilotTurn{scope: scope, session: session, history: input.history, interaction: uuid.New(), task: uuid.New()}
-	plan := &CopilotAutoPlan{selection: selection, turn: turn, tools: &copilotToolHistory{}}
+	plan := &CopilotAutoPlan{selection: selection, turn: turn, tools: &copilotToolHistory{group: turn.interaction}}
 	if active != nil && active.Route().Info.ID == plan.Route().Info.ID && active.Route().Endpoint == plan.Route().Endpoint {
 		plan.replay, plan.firstUser = active.replay, active.firstUser
+		plan.replayExisting = true
 	} else {
 		plan.replay, plan.firstUser = uuid.New(), users[len(users)-1].digest
 	}
@@ -520,9 +577,16 @@ func copilotOwnerScope(caller, sessionID, tier string) uuid.UUID {
 
 // ObserveDelivery indexes the public turn under both the private credential
 // scope and a caller-scoped owner lookup used before round-robin selection.
-func (r *CopilotAutoRouter) ObserveDelivery(p *CopilotAutoPlan, turn CopilotTurn, format translator.Format, root ojson.Result) {
+func (r *CopilotAutoRouter) ObserveDelivery(ctx context.Context, delivery *CopilotDelivery, p *CopilotAutoPlan, turn CopilotTurn, format translator.Format, root ojson.Result) error {
+	if p != nil && p.store != nil {
+		delivery.collect(format, root)
+		if !delivery.HoldBindings {
+			return delivery.Publish(ctx, p)
+		}
+		return nil
+	}
 	if !r.turns.Observe(turn, format, root) || p == nil {
-		return
+		return nil
 	}
 	copilotOutputIDs(format, root, func(kind, id string) {
 		if kind == "call:" && id != "" {
@@ -537,15 +601,16 @@ func (r *CopilotAutoRouter) ObserveDelivery(p *CopilotAutoPlan, turn CopilotTurn
 		owner.scope = aliasScope
 		r.turns.Observe(owner, format, root)
 	}
+	return nil
 }
 
-func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+func (r *CopilotAutoRouter) ContinuationOwner(ctx context.Context, model, sessionID string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, homeMode bool, now func() time.Time) (string, error) {
 	payload := req.Payload
 	if opts.SourceFormat == translator.FormatGemini {
 		var err error
 		payload, err = normalizeCopilotGeminiCallIDs(payload)
 		if err != nil {
-			return ""
+			return "", nil
 		}
 	}
 	input := ParseCopilotTurnInput(payload, opts.SourceFormat, copilotAutoSelection)
@@ -557,8 +622,8 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 			}
 		}
 	}
-	if input.Initiator != "agent" && input.previous == "" && len(references) == 0 {
-		return ""
+	if len(input.toolResultIDs) == 0 && input.previous == "" && len(references) == 0 {
+		return "", nil
 	}
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	model = strings.ToLower(strings.TrimSpace(model))
@@ -573,8 +638,16 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 	}
 	for _, key := range keys {
 		scope := copilotOwnerScope(caller, sessionID, key)
+		if homeMode {
+			store := copilotAutoStore{now: now}
+			owner, err := store.owner(ctx, scope, input, references)
+			if err != nil || owner != "" {
+				return owner, err
+			}
+			continue
+		}
 		owner := ""
-		if p := r.parentPlan(scope, input.history, input.toolResultIDs, input.previous); p != nil {
+		if p, _ := r.parentPlan(ctx, nil, scope, input.history, input.toolResultIDs, input.previous); p != nil {
 			owner = p.owner
 		}
 		// Resolve only opaque ownership here. History expansion remains private
@@ -594,8 +667,8 @@ func (r *CopilotAutoRouter) ContinuationOwner(model, sessionID string, req clipr
 			owner = p.owner
 		}
 		if valid && owner != "" {
-			return owner
+			return owner, nil
 		}
 	}
-	return ""
+	return "", nil
 }

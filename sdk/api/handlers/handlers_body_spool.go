@@ -8,24 +8,14 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 )
 
-type responseInterceptorDetector interface {
-	HasResponseInterceptors() bool
-}
-
-// bodyReadingHooksActive reports whether a plugin hook receives the request body: request,
-// stream-chunk, response interceptors or WebSocket response observers.
+// bodyReadingHooksActive conservatively treats active interceptors as body readers.
 func (h *BaseAPIHandler) bodyReadingHooksActive() bool {
 	host := h.interceptorHost()
 	if host == nil {
 		return false
 	}
-	if requestInterceptorsEnabled(host) || streamInterceptorsEnabled(host) || webSocketResponseObserversEnabled(host) {
-		return true
-	}
-	if d, ok := host.(responseInterceptorDetector); ok {
-		return d.HasResponseInterceptors()
-	}
-	return true
+	return requestInterceptorsEnabled(host) || streamInterceptorsEnabled(host, "") ||
+		webSocketResponseObserversEnabled(host) || responseInterceptorsEnabled(host, "")
 }
 
 // bodySpoolHookGuard expands a spooled skeleton for body-reading plugin hooks and plugin executors,
