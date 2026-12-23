@@ -37,6 +37,7 @@ var v8ClientPaths = []configPath{
 var v8SharedPaths = []configPath{
 	{"oauth.providers.codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"},
 	{"oauth.providers.codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"},
+	{"oauth.providers.codex.first-chunk-timeout-seconds", "upstream.codex.first-chunk-timeout-seconds"},
 	{"oauth.providers.codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"},
 	{"oauth.providers.codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"},
 	{"oauth.providers.codex.model-level-cooling", "upstream.codex.model-level-cooling"},
@@ -94,6 +95,7 @@ func buildV8Paths() []configPath {
 		{"oauth-request-scoped-errors", "oauth.request-scoped-errors"}, {"oauth-settings", "oauth.settings"}, {"ws-auth", "oauth.providers.aistudio.ws-auth"},
 		{"codex.disable-codex-cloaking", "upstream.codex.disable-codex-cloaking"},
 		{"codex.stream-bootstrap-buffering", "upstream.codex.stream-bootstrap-buffering"},
+		{"codex.first-chunk-timeout-seconds", "upstream.codex.first-chunk-timeout-seconds"},
 		{"codex.stream-bootstrap-timeout", "upstream.codex.stream-bootstrap-timeout"},
 		{"codex.orphan-delegation-compatibility", "upstream.codex.orphan-delegation-compatibility"},
 		{"codex.model-level-cooling", "upstream.codex.model-level-cooling"},

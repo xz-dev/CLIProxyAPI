@@ -211,6 +211,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Codex.StreamBootstrapBuffering != newCfg.Codex.StreamBootstrapBuffering {
 		changes = append(changes, fmt.Sprintf("codex.stream-bootstrap-buffering: %t -> %t", oldCfg.Codex.StreamBootstrapBuffering, newCfg.Codex.StreamBootstrapBuffering))
 	}
+	if oldCfg.Codex.FirstChunkTimeoutSeconds != newCfg.Codex.FirstChunkTimeoutSeconds {
+		changes = append(changes, fmt.Sprintf("codex.first-chunk-timeout-seconds: %d -> %d", oldCfg.Codex.FirstChunkTimeoutSeconds, newCfg.Codex.FirstChunkTimeoutSeconds))
+	}
 	if strings.TrimSpace(oldCfg.Codex.StreamBootstrapTimeout) != strings.TrimSpace(newCfg.Codex.StreamBootstrapTimeout) {
 		changes = append(changes, fmt.Sprintf("codex.stream-bootstrap-timeout: %s -> %s", strings.TrimSpace(oldCfg.Codex.StreamBootstrapTimeout), strings.TrimSpace(newCfg.Codex.StreamBootstrapTimeout)))
 	}

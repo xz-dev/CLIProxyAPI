@@ -812,6 +812,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}
 	attemptedAuths := make(map[string]struct{})
 	streamCtx := withRouteProviders(ctx, normalized)
+	if cfg := m.runtimeConfigSnapshot(); cfg != nil && slices.Contains(normalized, "codex") && !isOpenAIImageExecutionOptions(opts) {
+		if budget := cfg.Codex.FirstChunkBudget(); budget > 0 {
+			streamCtx = context.WithValue(streamCtx, codexFirstChunkKey{}, codexFirstChunkWindow{budget, time.Now().Add(2 * budget)})
+		}
+	}
 	retryRoundPending := false
 	retryRoundWaited := false
 	for {

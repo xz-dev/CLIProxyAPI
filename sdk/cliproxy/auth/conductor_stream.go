@@ -16,6 +16,13 @@ import (
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
+type codexFirstChunkKey struct{}
+
+type codexFirstChunkWindow struct {
+	attempt time.Duration
+	until   time.Time
+}
+
 func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
 	if ch == nil {
 		return
@@ -1079,6 +1086,26 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		}
 
 		var cancelAttempt context.CancelFunc
+		var firstChunkTimer *time.Timer
+		window, _ := execCtx.Value(codexFirstChunkKey{}).(codexFirstChunkWindow)
+		firstChunkError := func() error {
+			err := &Error{Code: "codex_first_chunk_timeout", Message: "Codex timed out before the first stream chunk", HTTPStatus: http.StatusGatewayTimeout, Retryable: true}
+			if !time.Now().Before(window.until) {
+				return wrapRequestStopError(err)
+			}
+			return err
+		}
+		// Bound the scheduler's uncommitted attempt, not the lifetime of the stream.
+		finishBootstrap := func(err error) error {
+			if firstChunkTimer != nil {
+				stopped := firstChunkTimer.Stop()
+				firstChunkTimer = nil
+				if !stopped && execCtx.Err() == nil {
+					return firstChunkError()
+				}
+			}
+			return err
+		}
 		var attemptCleaned bool
 		startAttempt := func(parent context.Context) context.Context {
 			if cancelAttempt != nil {
@@ -1100,6 +1127,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			return attemptCtx
 		}
 		cancelCurrentAttempt := func() {
+			if firstChunkTimer != nil {
+				firstChunkTimer.Stop()
+				firstChunkTimer = nil
+			}
 			if cancelAttempt != nil {
 				cancelAttempt()
 				cancelAttempt = nil
@@ -1143,13 +1174,27 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		if onUpstreamAttempt != nil {
 			onUpstreamAttempt(auth)
 		}
+		runStream := func(attemptCtx context.Context) (*cliproxyexecutor.StreamResult, error) {
+			if provider == "codex" && window.attempt > 0 {
+				budget := min(window.attempt, time.Until(window.until))
+				if budget <= 0 {
+					return nil, firstChunkError()
+				}
+				firstChunkTimer = time.AfterFunc(budget, cancelAttempt)
+			}
+			res, err := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+			if err != nil {
+				err = finishBootstrap(err)
+			}
+			return res, err
+		}
 		var preRefreshStreamErr error
 		attemptCtx := startAttempt(execCtx)
 		startStream := time.Now()
 		var streamResult *cliproxyexecutor.StreamResult
 		errStream := errIntercept
 		if errStream == nil {
-			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+			streamResult, errStream = runStream(attemptCtx)
 		}
 		syncActiveAuth()
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -1185,7 +1230,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					accessToken = authAccessTokenForRequest(execCtx, auth, execOpts.Headers)
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
-					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+					streamResult, errStream = runStream(attemptCtx)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errStream == nil || hasUpstreamExecutionAttempt(errStream)) {
@@ -1272,6 +1317,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var preRefreshBootstrapErr error
 		var preRefreshBootstrapHeaders http.Header
 		buffered, closed, bootstrapErr := readStreamBootstrap(attemptCtx, streamResult.Chunks)
+		bootstrapErr = finishBootstrap(bootstrapErr)
 		syncActiveAuth()
 		bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
 		if errCtx := execCtx.Err(); errCtx != nil {
@@ -1299,7 +1345,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					accessToken = authAccessTokenForRequest(execCtx, auth, execOpts.Headers)
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
-					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
+					retryStream, retryErr := runStream(attemptCtx)
 					syncActiveAuth()
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
 					retryStream, retryErr = validateStreamResult(retryStream, retryErr)
@@ -1316,6 +1362,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					} else {
 						streamResult = retryStream
 						buffered, closed, bootstrapErr = readStreamBootstrap(attemptCtx, streamResult.Chunks)
+						bootstrapErr = finishBootstrap(bootstrapErr)
 						syncActiveAuth()
 						bootstrapErr = markUpstreamExecutionAttemptFromContext(attemptCtx, bootstrapErr)
 						if errCtx := execCtx.Err(); errCtx != nil {

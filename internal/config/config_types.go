@@ -453,6 +453,8 @@ type CodexConfig struct {
 	// either transport is not, so the request may be retried on another credential.
 	// Default is false.
 	StreamBootstrapBuffering bool `yaml:"stream-bootstrap-buffering" json:"stream-bootstrap-buffering"`
+	// FirstChunkTimeoutSeconds bounds a Codex scheduling attempt until its first nonempty output. Zero disables it.
+	FirstChunkTimeoutSeconds int `yaml:"first-chunk-timeout-seconds,omitempty" json:"first-chunk-timeout-seconds,omitempty"`
 	// StreamBootstrapTimeout specifies an optional maximum duration to hold back uncommitted response
 	// headers during bootstrap buffering before releasing the stream to the client.
 	// Defaults to "0" (unlimited time, relying purely on the 48-frame and 1MB byte bounds).
@@ -506,6 +508,14 @@ func (c CodexConfig) EffectiveSignInWithChatGPTIdentifier() string {
 const DefaultCodexStreamBootstrapTimeout = 0
 
 const maxBootstrapTimeoutSeconds = int64(math.MaxInt64 / time.Second)
+
+// FirstChunkBudget returns the optional scheduling budget, separate from buffering.
+func (c *CodexConfig) FirstChunkBudget() time.Duration {
+	if c == nil || c.FirstChunkTimeoutSeconds <= 0 || int64(c.FirstChunkTimeoutSeconds) > maxBootstrapTimeoutSeconds/2 {
+		return 0
+	}
+	return time.Duration(c.FirstChunkTimeoutSeconds) * time.Second
+}
 
 // StreamBootstrapTimeoutDuration returns the maximum duration to buffer bootstrap events.
 // Defaults to 0 (unlimited time, relying purely on the 48-frame and 1MB byte bounds).
