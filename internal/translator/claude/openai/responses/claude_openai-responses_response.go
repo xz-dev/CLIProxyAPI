@@ -2,6 +2,7 @@ package responses
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -72,6 +73,8 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	RefusalCode       string
+	RefusalMessage    string
 	FallbackModel     string
 	Fallbacks         translatorcommon.ClaudeFallbackChain
 	// usage aggregation
@@ -906,14 +909,24 @@ func (st *claudeToResponsesState) finalizeAssistantMessageWithStatus(status stri
 	return out
 }
 
-func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToResponsesState {
+func newClaudeToResponsesState(requestJSON []byte, toolSearch, inlineAdditionalTools bool) *claudeToResponsesState {
 	root := util.ParseGJSONBytesNoCopy(bytes.Clone(requestJSON))
-	winners := responsesToolWinners(root, toolSearch)
+	var winners map[string]responsesToolDescriptor
+	var toolNames claudeToolNames
+	if inlineAdditionalTools {
+		descriptors := responsesToolDescriptors(root, toolSearch)
+		firstConversationIdx := responsesFirstConversationItemIndex(root)
+		winners = responsesActiveToolWinnersForRequest(root, descriptors, firstConversationIdx)
+		toolNames = buildClaudeToolNames(root, toolSearch)
+	} else {
+		winners = responsesToolWinners(root, toolSearch)
+		toolNames = buildClaudeToolNamesWithWinners(root, winners, toolSearch)
+	}
 	return &claudeToResponsesState{
 		ToolSearch:              toolSearch,
 		RequestEcho:             extractResponsesRequestEcho(root),
 		ToolWinners:             winners,
-		ToolNames:               buildClaudeToolNamesWithWinners(root, winners, toolSearch),
+		ToolNames:               toolNames,
 		ApplyPatchCalls:         make(map[string]*translatorcommon.ApplyPatchCallState),
 		FuncItemAdded:           make(map[int]bool),
 		FuncArgsSent:            make(map[int]int),
@@ -936,7 +949,7 @@ func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToRes
 // ConvertClaudeResponseToOpenAIResponses converts Claude SSE to OpenAI Responses SSE events.
 func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
-		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx))
+		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	}
 	st := (*param).(*claudeToResponsesState)
 	if st.ToolInputError() != nil || st.CompletedEmitted {
@@ -980,6 +993,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			st.ReasoningIndex = -1
 			st.ReasoningItems = nil
 			st.StopReason = ""
+			st.RefusalCode, st.RefusalMessage = "", ""
 			st.FallbackModel = ""
 			st.Fallbacks.Reset()
 			st.ApplyPatchCalls = make(map[string]*translatorcommon.ApplyPatchCallState)
@@ -1306,6 +1320,12 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		st.Usage.Merge(usage)
 		if stopReason := root.Get("delta.stop_reason"); stopReason.Exists() {
 			st.StopReason = strings.Clone(stopReason.String())
+			st.RefusalCode, st.RefusalMessage = "", ""
+			if strings.EqualFold(strings.TrimSpace(st.StopReason), "refusal") {
+				details := root.Get("delta.stop_details")
+				st.RefusalCode = strings.Clone(strings.TrimSpace(details.Get("category").Str))
+				st.RefusalMessage = strings.Clone(strings.TrimSpace(details.Get("explanation").Str))
+			}
 		}
 		defaultFrom := st.RequestEcho.model
 		if defaultFrom == "" {
@@ -1354,6 +1374,10 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		_ = completedDoc.Set("response.status", responseStatus)
 		if len(incompleteDetails) > 0 {
 			_ = completedDoc.SetRawBytes("response.incomplete_details", incompleteDetails)
+		}
+		if st.RefusalCode != "" || st.RefusalMessage != "" {
+			_ = completedDoc.Set("response.error.code", cmp.Or(st.RefusalCode, "refusal"))
+			_ = completedDoc.Set("response.error.message", cmp.Or(st.RefusalMessage, "Claude refused the request."))
 		}
 		if claudeStopReasonPauseTurn(st.StopReason) {
 			_ = completedDoc.Set("response.end_turn", false)
@@ -1661,7 +1685,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelN
 	}
 
 	reqBytes := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
-	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx))
+	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	if param != nil {
 		*param = st
 	}

@@ -130,21 +130,15 @@ func (v *splicedView) ReadAt(p []byte, off int64) (int, error) {
 	return total, nil
 }
 
-// SplicedSHA256 hashes encoded as if the skeleton fragments it was built from were the original
-// bytes (spooled values are canonical, so any JSON re-encoding left them unchanged). ok is false
-// when encoded carries no live marker.
-func SplicedSHA256(encoded []byte) (sum [32]byte, ok bool) {
+// SplicedFingerprint streams canonical media into a session fingerprint without materializing it.
+func SplicedFingerprint(encoded []byte) io.Reader {
 	sp := lookup(encoded)
-	if sp == nil || !sp.Has(encoded) {
-		return sum, false
+	if !sp.Has(encoded) {
+		return nil
 	}
 	r, _, err := sp.Reader(encoded)
 	if err != nil {
-		return sum, false
+		return nil
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, r); err != nil {
-		return sum, false
-	}
-	return [32]byte(h.Sum(nil)), true
+	return r
 }
