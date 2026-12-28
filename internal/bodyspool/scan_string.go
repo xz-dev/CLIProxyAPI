@@ -152,7 +152,8 @@ func (s *scanner) spill(buf []byte) error {
 		s.sp = sp
 	}
 	blob := s.sp.begin()
-	canonical := inlineHeader || (scheme == len(dataPrefix) && buf[keep-1] == ';')
+	// Only legacy prefixes may bypass the base64 check for printable payloads.
+	canonical := keep == 0 || (scheme == len(dataPrefix) && (buf[keep-1] == ',' || buf[keep-1] == ';'))
 	validBase64 := split != nil
 	check := func(c byte) {
 		canonical = canonical && canonicalByte(c)
