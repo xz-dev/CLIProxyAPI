@@ -10,12 +10,24 @@ import (
 )
 
 func TestParameterWitness342(t *testing.T) {
-	const param = `\u0071`
-	const payload = `QUJ\u0044`
-	raw := []byte(`{"image_url":"data:image/png;x=` + strings.Repeat(param, 12000) + `;base64,` + strings.Repeat(payload, 1024) + `"}`)
+	checkSplitWitness(t, strings.Repeat(`\u0071`, 12000), strings.Repeat(`QUJ\u0044`, 1024))
+}
+
+func TestSplitWitness342(t *testing.T) {
+	for param, value := range map[string]string{"plain": "q", "escaped": `\u0071`} {
+		for payload, block := range map[string]string{"plain": "QUJD", "escaped": `QUJ\u0044`} {
+			t.Run(param+"/"+payload, func(t *testing.T) {
+				checkSplitWitness(t, strings.Repeat(value, 65537), strings.Repeat(block, 1024))
+			})
+		}
+	}
+}
+
+func checkSplitWitness(t *testing.T, param, payload string) {
+	raw := []byte(`{"image_url":"data:image/png;x=` + param + `;base64,` + payload + `"}`)
 	sk, sp := ingest(t, raw)
 	if sp.Blobs() != 1 || bytes.Count(sk, []byte(MarkerPrefix)) != 2 {
-		t.Fatal("expected both escaped ranges")
+		t.Fatal("expected both ranges")
 	}
 	encode := func(b []byte) []byte {
 		doc := ojson.NewDoc([]byte(`{"image_url":""}`))
@@ -39,7 +51,7 @@ func TestParameterWitness342(t *testing.T) {
 			if len(red) != len(tc.wire) || bytes.Contains(red, []byte(sp.nonce)) || bytes.Count(red, []byte(MarkerPrefix+strings.Repeat("x", nonceHex))) != 2 {
 				t.Fatal("nonce redaction")
 			}
-			for _, sample := range []string{param, payload, "qqqq", "QUJD"} {
+			for _, sample := range []string{`\u0071`, `QUJ\u0044`, "qqqq", "QUJD"} {
 				if bytes.Contains(red, []byte(sample)) {
 					t.Fatal("media in redaction")
 				}
@@ -70,7 +82,7 @@ func TestParameterWitness342(t *testing.T) {
 							for _, err := range []error{sizeErr, readErr} {
 								var e *Error
 								if r != nil || !errors.As(err, &e) || e.Status != 500 || e.Code != "marker_unresolved" {
-									t.Fatalf("accepted substitution offset=%d byte=%02x", i-start, b)
+									t.Fatalf("accepted substitution offset=%d byte=%02x sizeErr=%v readErr=%v", i-start, b, sizeErr, readErr)
 								}
 							}
 						}

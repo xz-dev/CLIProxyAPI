@@ -178,3 +178,13 @@ func TestLongCanonicalURLWithoutBase64(t *testing.T) {
 		t.Fatal("changed legacy bytes")
 	}
 }
+
+func TestSplitWitnessCompatibility342(t *testing.T) {
+	for param, value := range map[string]string{"plain": "q", "escaped": `\u0071`} {
+		for payload, block := range map[string]string{"plain": "QUJD", "escaped": `QUJ\u0044`} {
+			t.Run(param+"/"+payload, func(t *testing.T) {
+				checkURLRanges(t, "data:image/png;", "x="+strings.Repeat("p", 65537)+value, strings.Repeat("QUJD", 16384)+block)
+			})
+		}
+	}
+}
