@@ -1,0 +1,153 @@
+name: CPA data URL verification and main image
+
+on:
+  push:
+    branches: [ci-cpa-data-url-340-combined-test, ci-cpa-data-url-340-release]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'xz-dev/CLIProxyAPI' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Require a single workflow-only commit and test its parent
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^@ | wc -l)" -eq 1
+          test "$(git diff --name-status HEAD^ HEAD)" = $'A\t.github/workflows/cpa-data-url-340.yml'
+          git switch --detach HEAD^
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Source: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Prove escaped first delimiters fail on the tests-only parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixed=$(git rev-parse HEAD)
+          test "$fixed" = 3fee482d039141eb431fd206472116e8f5abc465
+          test "$(git rev-parse HEAD~2)" = 59b8eac20cf3673b2001ea274df4e1451c0cd6e4
+          git diff --exit-code HEAD~2 HEAD -- internal/bodyspool/url_split_test.go
+          git switch --detach HEAD~2
+          for payload in canonical mixed; do
+            log="$RUNNER_TEMP/red-$payload.jsonl"
+            status=0
+            go test -count=1 -json -run "^TestFirstSemicolon241$/^(lower|upper)$/^${payload}$/^(chat|responses)$" ./internal/bodyspool > "$log" || status=$?
+            cat "$log"
+            test "$status" = 1
+            jq -es --arg payload "$payload" '
+              [ ("lower", "upper") as $prefix | ("chat", "responses") as $api |
+                "TestFirstSemicolon241/\($prefix)/\($payload)/\($api)" ] as $expected |
+              [ .[] | select(.Action == "fail") | .Test ] as $failed |
+              [ .[] | select(.Action == "output" and (.Output | contains("request_too_large") and contains("inline-bytes limit of 65536 bytes"))) | .Test ] as $observed |
+              (($expected - $failed) == []) and (($expected - $observed) == []) and all(.[]; .Action != "skip")
+            ' "$log"
+          done
+          git switch --detach "$fixed"
+
+      - name: Require all data URL, boundary, legacy placement and session cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 -json -run '^Test(FirstSemicolon(Fallback)?241|LongCanonicalURLWithoutBase64|URLCommaBoundary241|SpoolSessionText241)$' ./internal/bodyspool ./sdk/cliproxy/session | tee "$RUNNER_TEMP/cases.jsonl"
+          jq -es '
+            [ .[] | select(.Action == "pass") | .Test ] as $passed |
+            ([ ("literal", "lower", "upper") as $prefix | ("canonical", "mixed") as $payload |
+              ("chat", "responses") as $api | "TestFirstSemicolon241/\($prefix)/\($payload)/\($api)" ] +
+            ["TestLongCanonicalURLWithoutBase64"] +
+            [ (30, 255, 256) as $comma | ("chat", "responses") as $api |
+              ("canonical", "unicode", "slash", "short", "nonhex") as $tail |
+              "TestURLCommaBoundary241/\($comma)/\($api)/\($tail)" ] +
+            [ ("oversized_key", "trimmed_key", "exact_key", "over_key", "chat_string",
+               "responses_text", "system_masks", "trimmed_sample", "trimmed_inline", "decoded_inline") as $case |
+              "TestSpoolSessionText241/\($case)" ] +
+            [ ("nonhex", "short", "quoted-backslash", "not-semicolon",
+               "payload-short", "payload-nonhex", "payload-not-base64") as $case |
+              "TestFirstSemicolonFallback241/\($case)" ]) as $required |
+            (($required - $passed) == []) and all(.[]; .Action != "skip")
+          ' "$RUNNER_TEMP/cases.jsonl"
+
+      - name: Test patched packages and native plugin host
+        run: >-
+          go test -count=1
+          ./internal/bodyspool/ ./internal/config/ ./internal/util/ ./internal/api/...
+          ./sdk/api/handlers/... ./sdk/cliproxy/auth/ ./sdk/cliproxy/session/ ./sdk/cliproxy/usage/
+          ./internal/runtime/executor/... ./internal/pluginhost/
+
+      - name: Compile the server
+        run: go build -o "$RUNNER_TEMP/test-output" ./cmd/server
+
+  image:
+    if: github.ref == 'refs/heads/ci-cpa-data-url-340-release'
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: ${{ needs.verify.outputs.source }}
+      IMAGE: ghcr.io/xz-dev/cli-proxy-api
+      IMAGE_TAG: ci-${{ needs.verify.outputs.source }}-data-url
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Require promoted main to match the tested source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "BUILD_DATE=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish the tested main image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            VERSION=${{ env.IMAGE_TAG }}
+            COMMIT=${{ env.SOURCE_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/xz-dev/CLIProxyAPI
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+
+      - name: Record immutable image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Source: `%s`\nImage: `%s@%s`\n' "$SOURCE_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
