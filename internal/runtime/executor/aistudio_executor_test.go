@@ -695,9 +695,38 @@ func TestAIStudioExecutorClaudeMalformedFunctionCallReturnsRetryableError(t *tes
 	}
 }
 
+// Hold only the real executor's terminal error until the client has canceled
+// in response to the SSE error. This forces the cancellation-first ordering.
+type delayedAIStudioTerminal struct {
+	*AIStudioExecutor
+	canceled <-chan struct{}
+}
+
+func (e *delayedAIStudioTerminal) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	res, err := e.AIStudioExecutor.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan cliproxyexecutor.StreamChunk)
+	go func() {
+		defer close(out)
+		sawError := false
+		for chunk := range res.Chunks {
+			if bytes.Contains(chunk.Payload, []byte("event: error")) {
+				sawError = true
+			}
+			if sawError && chunk.Err != nil {
+				<-e.canceled
+			}
+			out <- chunk
+		}
+	}()
+	return &cliproxyexecutor.StreamResult{Headers: res.Headers, Chunks: out}, nil
+}
+
 func TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure(t *testing.T) {
 	malformedBody := `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":10,"thoughtsTokenCount":313,"totalTokenCount":443},"modelVersion":"gemini-4-argon"}`
-	for _, mode := range []string{"stream_end", "http_resp"} {
+	for _, mode := range []string{"stream_end", "http_resp", "stream_end_after_cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			authID := "aistudio-cancel-" + mode
 			connected := make(chan struct{})
@@ -775,7 +804,11 @@ func TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsCondu
 			auth := &cliproxyauth.Auth{ID: authID, Provider: "aistudio", Status: cliproxyauth.StatusActive}
 			resultHook := &malformedFunctionCallResultHook{authID: auth.ID, results: make(chan cliproxyauth.Result, 1)}
 			manager := cliproxyauth.NewManager(nil, nil, resultHook)
-			manager.RegisterExecutor(exec)
+			if mode == "stream_end_after_cancel" {
+				manager.RegisterExecutor(&delayedAIStudioTerminal{AIStudioExecutor: exec, canceled: canceled})
+			} else {
+				manager.RegisterExecutor(exec)
+			}
 			if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
 				t.Fatalf("Register() error = %v", errRegister)
 			}
