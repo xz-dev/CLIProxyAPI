@@ -38,8 +38,9 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 			idx = int(v)
 		}
 		if ok {
-			suffix := "~"
-			param := s.blobs[idx].parameter
+			blob := &s.blobs[idx]
+			suffix := blob.payloadWitness()
+			param := blob.parameter
 			switch {
 			case param != nil && param.saved == 0 && bytes.HasPrefix(skel[end:], []byte(parameterWitness)):
 				parameter, suffix = true, parameterWitness
@@ -47,12 +48,8 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 				parameter, suffix = true, parameterRaw
 			case param != nil && param.saved != 0 && bytes.HasPrefix(skel[end:], []byte(parameterDoc)):
 				parameter, doc, suffix = true, true, parameterDoc
-			case s.blobs[idx].saved != 0:
-				suffix = rawWitness
-				if bytes.HasPrefix(skel[end:], []byte(docWitness)) {
-					doc = true
-					suffix = docWitness
-				}
+			case blob.saved != 0 && bytes.HasPrefix(skel[end:], []byte(docWitness)):
+				doc, suffix = true, docWitness
 			}
 			ok = bytes.HasPrefix(skel[end:], []byte(suffix))
 			end += len(suffix)

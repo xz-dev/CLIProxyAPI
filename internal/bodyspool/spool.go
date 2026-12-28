@@ -87,12 +87,19 @@ func (s *Spool) BlobBytes() int64 {
 	return s.size
 }
 
-func (s *Spool) marker(idx int) []byte {
-	suffix := "~"
-	if s.blobs[idx].saved != 0 {
-		suffix = rawWitness
+func (b *blobSegment) payloadWitness() string {
+	if b.saved != 0 {
+		return rawWitness
 	}
-	return fmt.Appendf(nil, "%s%s:%08x%s", MarkerPrefix, s.nonce, idx, suffix)
+	if b.parameter != nil {
+		// A bare ~ would accept a parameter tag with its first byte corrupted.
+		return "b~"
+	}
+	return "~"
+}
+
+func (s *Spool) marker(idx int) []byte {
+	return fmt.Appendf(nil, "%s%s:%08x%s", MarkerPrefix, s.nonce, idx, s.blobs[idx].payloadWitness())
 }
 
 func (s *Spool) file() (*os.File, error) {
