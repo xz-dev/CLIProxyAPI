@@ -1031,7 +1031,7 @@ func deriveMessagesRoot(s *rawJSONScanner, body rawJSONVal, includeTopLevelSyste
 		return true
 	})
 	if includeTopLevelSystem && systemVal.exists() {
-		hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, systemVal, "")
+		hasher.appendInstructionFromRawJSON(s, systemVal, "")
 	}
 	if messagesVal.kind != rawJSONArray {
 		return
@@ -1052,7 +1052,7 @@ func deriveMessagesRoot(s *rawJSONScanner, body rawJSONVal, includeTopLevelSyste
 		})
 		switch normalizedRawString(s, roleVal) {
 		case "system", "developer":
-			hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, contentVal, "")
+			hasher.appendInstructionFromRawJSON(s, contentVal, "")
 		case "user":
 			visitRawCanonicalParts(s, contentVal, "", false, nil, hasher.writePart)
 			if hasher.started {
@@ -1075,7 +1075,7 @@ func deriveResponsesRoot(s *rawJSONScanner, body rawJSONVal, hasher *rootHasher)
 		return true
 	})
 	if instructionsVal.exists() {
-		hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, instructionsVal, "")
+		hasher.appendInstructionFromRawJSON(s, instructionsVal, "")
 	}
 	if !inputVal.exists() {
 		return
@@ -1103,7 +1103,7 @@ func deriveResponsesRoot(s *rawJSONScanner, body rawJSONVal, hasher *rootHasher)
 		})
 		switch normalizedRawString(s, roleVal) {
 		case "system", "developer":
-			hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, contentVal, "")
+			hasher.appendInstructionFromRawJSON(s, contentVal, "")
 		case "user":
 			visitRawCanonicalParts(s, contentVal, "", false, nil, hasher.writePart)
 			if hasher.started {
@@ -1145,7 +1145,7 @@ func deriveGeminiRoot(s *rawJSONScanner, body rawJSONVal, hasher *rootHasher) {
 	})
 	hasher.resourceRaw = firstTrimmedRawString(s, cachedCamel, cachedSnake)
 	if sysVal, ok := firstNonNullRawVal(sysCamel, sysSnake); ok {
-		hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, rawContentValue(s, sysVal), "")
+		hasher.appendInstructionFromRawJSON(s, rawContentValue(s, sysVal), "")
 	}
 	if contentsVal.kind != rawJSONArray {
 		return
@@ -1202,7 +1202,7 @@ func deriveInteractionsRoot(s *rawJSONScanner, body rawJSONVal, hasher *rootHash
 		return true
 	})
 	if sysVal, ok := firstNonNullRawVal(sysSnake, sysCamel); ok {
-		hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, rawContentValue(s, sysVal), "")
+		hasher.appendInstructionFromRawJSON(s, rawContentValue(s, sysVal), "")
 	}
 	if !inputVal.exists() {
 		return
@@ -1277,7 +1277,7 @@ func deriveInteractionsRoot(s *rawJSONScanner, body rawJSONVal, hasher *rootHash
 
 		stepType := normalizedRawString(s, typeVal)
 		if role == "system" || role == "developer" || stepType == "system_instruction" || stepType == "developer_instruction" {
-			hasher.instructions = appendInstructionFromRawJSON(s, hasher.instructions, stepContent, stepInheritedRole)
+			hasher.appendInstructionFromRawJSON(s, stepContent, stepInheritedRole)
 			return false
 		}
 		if role == "user" || stepType == "user_input" || ((stepType == "message" || stepType == "") && role == "") {
@@ -1289,11 +1289,11 @@ func deriveInteractionsRoot(s *rawJSONScanner, body rawJSONVal, hasher *rootHash
 	visitEntry(inputVal, "")
 }
 
-func appendInstructionFromRawJSON(s *rawJSONScanner, instructions []string, value rawJSONVal, inheritedRole string) []string {
+func (r *rootHasher) appendInstructionFromRawJSON(s *rawJSONScanner, value rawJSONVal, inheritedRole string) {
 	var builder strings.Builder
 	runeCount := 0
 	stop := func() bool {
-		return runeCount >= instructionRuneLimit
+		return r.spoolFailed || runeCount >= instructionRuneLimit
 	}
 	visitRawCanonicalParts(s, value, inheritedRole, true, stop, func(part rawCanonicalPart) {
 		if part.kind != "text" || runeCount >= instructionRuneLimit {
@@ -1310,8 +1310,23 @@ func appendInstructionFromRawJSON(s *rawJSONScanner, instructions []string, valu
 					return
 				}
 			}
-			for i := 0; i < len(part.valueRaw) && runeCount < instructionRuneLimit; {
-				rn, next := decodeNextRawJSONRune(part.valueRaw, i)
+			// One decoded rune consumes at most two JSON Unicode escapes. Keep
+			// the ordinary prefix path bounded even for very long inline text.
+			raw := part.valueRaw
+			limit := 12 * (instructionRuneLimit - runeCount)
+			if bytes.Contains(raw[:min(len(raw), limit+len(bodyspool.MarkerPrefix))], []byte(bodyspool.MarkerPrefix)) {
+				err := bodyspool.WriteSplicedFingerprint(raw, func([]byte) {}, func(reader io.Reader, size int64) error {
+					raw = make([]byte, min(size, int64(limit)))
+					_, errRead := io.ReadFull(reader, raw)
+					return errRead
+				})
+				if err != nil {
+					r.spoolFailed = true
+					return
+				}
+			}
+			for i := 0; i < len(raw) && runeCount < instructionRuneLimit; {
+				rn, next := decodeNextRawJSONRune(raw, i)
 				i = next
 				builder.WriteRune(rn)
 				runeCount++
@@ -1336,10 +1351,9 @@ func appendInstructionFromRawJSON(s *rawJSONScanner, instructions []string, valu
 			}
 		}
 	})
-	if runeCount == 0 {
-		return instructions
+	if runeCount != 0 {
+		r.instructions = append(r.instructions, builder.String())
 	}
-	return append(instructions, builder.String())
 }
 
 func visitRawCanonicalParts(s *rawJSONScanner, value rawJSONVal, inheritedRole string, textOnly bool, stop func() bool, emit func(rawCanonicalPart)) {
