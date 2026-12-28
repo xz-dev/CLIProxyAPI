@@ -432,7 +432,11 @@ func hasMediaField(value ojson.Result) bool {
 }
 
 func canonicalTextPart(value ojson.Result, maskSystemDynamics bool) CanonicalPart {
-	text := normalizeText(value.String(), maskSystemDynamics)
+	raw := value.String()
+	if part, ok := spooledTextPart(raw, maskSystemDynamics); ok {
+		return part
+	}
+	text := normalizeText(raw, maskSystemDynamics)
 	if len(text) > largePartThreshold {
 		return CanonicalPart{
 			Kind:         "text",

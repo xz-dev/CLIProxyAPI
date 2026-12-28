@@ -102,6 +102,12 @@ func (s *scanner) spill(buf []byte) error {
 		header := buf[:min(len(buf), dataURLKeep)]
 		if i := bytes.IndexByte(header, ','); i >= 0 {
 			keep = i + 1
+			// The whole header stays inline. Start the same escape decoder at
+			// the payload without introducing a second marker or changing limits.
+			start := parameterStart(header[:keep])
+			if start > 0 && start < keep-len(base64Boundary) && bytes.HasSuffix(header[:keep], []byte(base64Boundary)) {
+				split = &urlSplit{payload: int64(keep)}
+			}
 		} else if start := parameterStart(header); start > 0 {
 			keep = start
 			split = &urlSplit{}
@@ -110,7 +116,8 @@ func (s *scanner) spill(buf []byte) error {
 	for keep > 0 && (buf[keep-1] >= 0x80 || buf[keep-1] == '\\') { // never split a rune or an escape
 		keep--
 	}
-	if split == nil {
+	inlineHeader := split == nil || split.payload != 0
+	if inlineHeader {
 		if err := s.emitBytes(buf[:keep]); err != nil {
 			return err
 		}
@@ -123,11 +130,11 @@ func (s *scanner) spill(buf []byte) error {
 		s.sp = sp
 	}
 	blob := s.sp.begin()
-	canonical := split == nil || buf[keep-1] == ';'
-	canSplit := split != nil
+	canonical := inlineHeader || buf[keep-1] == ';'
+	validBase64 := split != nil
 	check := func(c byte) {
 		canonical = canonical && canonicalByte(c)
-		canSplit = canSplit && split.accept(c)
+		validBase64 = validBase64 && split.accept(c)
 	}
 	for _, c := range buf[keep:] {
 		check(c)
@@ -159,9 +166,10 @@ func (s *scanner) spill(buf []byte) error {
 	if err != nil {
 		return err
 	}
-	canSplit = canSplit && split.payload > int64(len(base64Boundary)) && split.payload < seg.n && split.escape.n == 0
+	validBase64 = validBase64 && split.escape.n == 0 && (inlineHeader || (split.payload > int64(len(base64Boundary)) && split.payload < seg.n))
+	canSplit := validBase64 && !inlineHeader
 	entry := blobSegment{segment: seg}
-	if split != nil {
+	if !inlineHeader {
 		if !canSplit && canonical && closed {
 			// Not a base64 URL. Preserve the old single-marker representation.
 			entry.prefix = string(buf[:keep])
@@ -169,12 +177,14 @@ func (s *scanner) spill(buf []byte) error {
 			return err
 		}
 	}
-	if (canSplit || canonical) && closed {
+	if (validBase64 || canonical) && closed {
+		if validBase64 {
+			entry.saved = split.saved
+		}
 		if canSplit {
 			entry.parameter = &segment{off: seg.off, n: split.payload - int64(len(base64Boundary))}
 			entry.off += split.payload
 			entry.n -= split.payload
-			entry.saved = split.saved
 		}
 		s.sp.blobs = append(s.sp.blobs, entry)
 		marker := s.sp.marker(len(s.sp.blobs) - 1)

@@ -130,13 +130,38 @@ func NormalizeToCanonicalUUID(rawID string) string {
 // NormalizeExplicitID validates an explicit client-provided session identifier.
 // It preserves opaque printable values while rejecting oversized or control-bearing IDs.
 func NormalizeExplicitID(raw string) string {
+	const maxIDBytes = 256
+	if r, live := spooledText(raw); live {
+		if r == nil {
+			return ""
+		}
+		prefix, err := io.ReadAll(io.LimitReader(r, maxIDBytes))
+		if err != nil {
+			return ""
+		}
+		// Only spaces can be trimmed from the printable ASCII spool suffix.
+		var tail [4096]byte
+		for {
+			n, errRead := r.Read(tail[:])
+			if len(bytes.Trim(tail[:n], " ")) != 0 {
+				return ""
+			}
+			if errRead == io.EOF {
+				break
+			}
+			if errRead != nil {
+				return ""
+			}
+		}
+		raw = string(prefix)
+	}
 	for _, r := range raw {
 		if unicode.IsControl(r) {
 			return ""
 		}
 	}
 	raw = strings.TrimSpace(raw)
-	if raw == "" || len(raw) > 256 {
+	if raw == "" || len(raw) > maxIDBytes {
 		return ""
 	}
 	return strings.Clone(raw)
