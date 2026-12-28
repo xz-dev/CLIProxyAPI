@@ -1,0 +1,50 @@
+name: AIStudio conductor cancellation control
+on:
+  push:
+    branches: [ci-cpa-executor-340-test]
+permissions:
+  contents: read
+jobs:
+  control:
+    if: github.repository == 'xz-dev/CLIProxyAPI' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compare production and candidate on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=6c19ca641ccebb0318d0427b4dd71a0b4d8b389e
+          candidate=721e649c20553aff9cd4ecae076754ab4aaa3755
+          test "$(git rev-parse HEAD^)" = "$candidate"
+          test "$(git rev-parse HEAD~3)" = "$base"
+          git diff --exit-code "$base" "$candidate" -- internal/runtime/executor sdk/cliproxy/auth go.mod go.sum
+          name=TestAIStudioExecutorClaudeMalformedFunctionCallCancelAfterErrorRecordsConductorFailure
+          failed=0
+          for sha in "$base" "$candidate"; do
+            git switch --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            echo "Testing $sha"
+            log="$RUNNER_TEMP/$sha.jsonl"
+            status=0
+            go test -count=5 -json -run "^${name}$" ./internal/runtime/executor > "$log" || status=$?
+            cat "$log"
+            echo "Revision $sha: go test exit $status" >> "$GITHUB_STEP_SUMMARY"
+            if (( status != 0 )); then failed=1; fi
+            for mode in stream_end http_resp; do
+              jq -sr --arg leaf "$name/$mode" '
+                [ .[] | select(.Test == $leaf) | .Action ] |
+                "\($leaf) runs=\(map(select(. == "run"))|length) passed=\(map(select(. == "pass"))|length) failed=\(map(select(. == "fail"))|length) skipped=\(map(select(. == "skip"))|length)"
+              ' "$log" | tee -a "$GITHUB_STEP_SUMMARY"
+              if ! jq -es --arg leaf "$name/$mode" '[.[] | select(.Test == $leaf and .Action == "pass")] | length == 5' "$log"; then failed=1; fi
+            done
+          done
+          exit "$failed"
