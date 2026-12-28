@@ -17,15 +17,17 @@ func register(s *Spool)   { registry.Store(s.nonce, s) }
 func unregister(s *Spool) { registry.Delete(s.nonce) }
 
 func lookup(fragment []byte) *Spool {
-	i := bytes.Index(fragment, []byte(MarkerPrefix))
-	if i < 0 || i+len(MarkerPrefix)+nonceHex > len(fragment) {
-		return nil
+	// A literal prefix can precede the live marker in a mixed value.
+	for {
+		i := bytes.Index(fragment, []byte(MarkerPrefix))
+		if i < 0 || i+len(MarkerPrefix)+nonceHex > len(fragment) {
+			return nil
+		}
+		fragment = fragment[i+len(MarkerPrefix):]
+		if v, ok := registry.Load(string(fragment[:nonceHex])); ok {
+			return v.(*Spool)
+		}
 	}
-	v, ok := registry.Load(string(fragment[i+len(MarkerPrefix) : i+len(MarkerPrefix)+nonceHex]))
-	if !ok {
-		return nil
-	}
-	return v.(*Spool)
 }
 
 // PartDigest is the fingerprint view of a large spliced value: its length, a sparse sample of
@@ -39,106 +41,81 @@ type PartDigest struct {
 // SplicedPartDigest computes the fingerprint view of a skeleton fragment as if it were the
 // original bytes. ok is false when the fragment carries no live marker.
 func SplicedPartDigest(fragment string, limit int) (PartDigest, bool) {
+	return FingerprintPart(fragment, limit, 0)
+}
+
+// FingerprintPart returns the entire serialized part in Sample when a Doc
+// rewrite shrinks it into the caller's bounded inline canonicalization path.
+func FingerprintPart(fragment string, limit, inline int) (PartDigest, bool) {
 	sp := lookup([]byte(fragment))
 	if sp == nil || !sp.Has([]byte(fragment)) {
 		return PartDigest{}, false
 	}
-	key := fragment
-	if v, ok := sp.digests.Load(key); ok {
+	if limit < 0 {
+		return PartDigest{}, false
+	}
+	key := struct {
+		fragment string
+		limit    int
+	}{fragment, limit}
+	if v, ok := sp.digests.Load(key); ok && v.(PartDigest).Size > inline {
 		return v.(PartDigest), true
 	}
-	ps, err := sp.parts([]byte(fragment))
+	r, size, err := sp.Reader([]byte(fragment))
 	if err != nil {
 		return PartDigest{}, false
 	}
-	view := &splicedView{s: sp, parts: ps}
-	for _, p := range ps {
-		if p.blob >= 0 {
-			view.size += sp.blobs[p.blob].n
-		} else {
-			view.size += int64(len(p.skel))
+	if inline > 0 && size <= int64(inline) {
+		b := make([]byte, int(size))
+		if _, err := io.ReadFull(r, b); err != nil {
+			return PartDigest{}, false
 		}
+		return PartDigest{Size: len(b), Sample: string(b)}, true
 	}
+	// Hash and sample the same serialized stream, including Doc rewrites.
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(view, 0, view.size)); err != nil {
-		return PartDigest{}, false
-	}
-	n := int(view.size)
-	sample := make([]byte, 0, limit)
+	reader := io.TeeReader(r, h)
+	n := int(size)
+	sample := make([]byte, min(n, limit))
 	if n <= limit {
-		sample = append(sample, readRange(view, 0, n)...)
+		if _, err := io.ReadFull(reader, sample); err != nil {
+			return PartDigest{}, false
+		}
 	} else {
-		head, middle := limit/3, limit/3
-		tail := limit - head - middle
-		sample = append(sample, readRange(view, 0, head)...)
-		sample = append(sample, readRange(view, (n-middle)/2, middle)...)
-		sample = append(sample, readRange(view, n-tail, tail)...)
+		head := limit / 3
+		middle := (n - head) / 2
+		if _, err := io.ReadFull(reader, sample[:head]); err != nil {
+			return PartDigest{}, false
+		}
+		if _, err := io.CopyN(io.Discard, reader, int64(middle-head)); err != nil {
+			return PartDigest{}, false
+		}
+		if _, err := io.ReadFull(reader, sample[head:2*head]); err != nil {
+			return PartDigest{}, false
+		}
+		if _, err := io.CopyN(io.Discard, reader, int64(n-limit+head-middle)); err != nil {
+			return PartDigest{}, false
+		}
+		if _, err := io.ReadFull(reader, sample[2*head:]); err != nil {
+			return PartDigest{}, false
+		}
 	}
 	d := PartDigest{Size: n, Sample: string(sample), Digest: hex.EncodeToString(h.Sum(nil))}
 	sp.digests.Store(key, d)
 	return d, true
 }
 
-func readRange(r io.ReaderAt, off, n int) []byte {
-	b := make([]byte, n)
-	got, _ := r.ReadAt(b, int64(off))
-	return b[:got]
-}
-
-// splicedView is an io.ReaderAt over the spliced view of a skeleton fragment.
-type splicedView struct {
-	s     *Spool
-	parts []part
-	size  int64
-}
-
-func (v *splicedView) ReadAt(p []byte, off int64) (int, error) {
-	total := 0
-	var pos int64
-	for _, pt := range v.parts {
-		n := int64(len(pt.skel))
-		if pt.blob >= 0 {
-			n = v.s.blobs[pt.blob].n
-		}
-		if len(p) == 0 {
-			break
-		}
-		if off >= pos+n {
-			pos += n
-			continue
-		}
-		rel := off - pos
-		want := min(int64(len(p)), n-rel)
-		if pt.blob < 0 {
-			copy(p, pt.skel[rel:rel+want])
-		} else {
-			f, err := v.s.file()
-			if err != nil {
-				return total, err
-			}
-			seg := v.s.blobs[pt.blob]
-			if _, err := f.ReadAt(p[:want], seg.off+rel); err != nil {
-				return total, err
-			}
-			_ = dropRange(f, seg.off+rel, want)
-		}
-		p, off, total, pos = p[want:], off+want, total+int(want), pos+n
-	}
-	if len(p) > 0 {
-		return total, io.EOF
-	}
-	return total, nil
-}
-
-// SplicedFingerprint streams canonical media into a session fingerprint without materializing it.
-func SplicedFingerprint(encoded []byte) io.Reader {
+// WriteSplicedFingerprint sends raw JSON spans through the identity decoder.
+// A Doc-encoded span is not necessarily canonical for session identity.
+func WriteSplicedFingerprint(encoded []byte, literal func([]byte), stream func(io.Reader, int64) error) error {
 	sp := lookup(encoded)
 	if !sp.Has(encoded) {
+		literal(encoded)
 		return nil
 	}
-	r, _, err := sp.Reader(encoded)
+	r, n, err := sp.Reader(encoded)
 	if err != nil {
-		return nil
+		return err
 	}
-	return r
+	return stream(r, n)
 }

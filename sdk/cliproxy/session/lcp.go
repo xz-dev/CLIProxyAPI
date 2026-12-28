@@ -542,8 +542,11 @@ func canonicalJSONPartRaw(kind, raw string) CanonicalPart {
 	clonedKind := strings.Clone(kind)
 	// Body spool: a part holding a spool marker is fingerprinted over its spliced bytes, so the
 	// fingerprint equals the one of the original body.
-	if d, ok := bodyspool.SplicedPartDigest(raw, sparseFingerprintBytes); ok && d.Size > largePartThreshold {
-		return CanonicalPart{Kind: clonedKind, Value: d.Sample, Digest: d.Digest, OriginalSize: d.Size, Sampled: true}
+	if d, ok := bodyspool.FingerprintPart(raw, sparseFingerprintBytes, largePartThreshold); ok {
+		if d.Size > largePartThreshold {
+			return CanonicalPart{Kind: clonedKind, Value: d.Sample, Digest: d.Digest, OriginalSize: d.Size, Sampled: true}
+		}
+		raw = d.Sample
 	}
 	if len(raw) > largePartThreshold {
 		return CanonicalPart{

@@ -2,14 +2,16 @@ package bodyspool
 
 import (
 	"bytes"
-	"fmt"
 	"io"
+	"strconv"
 )
 
 // part is one piece of the spliced view: skeleton bytes, or a spooled blob when blob >= 0.
 type part struct {
-	skel []byte
-	blob int
+	skel      []byte
+	blob      int
+	doc       bool
+	parameter bool
 }
 
 // parts resolves every marker of this spool's nonce in skel. A marker that carries the nonce but
@@ -27,18 +29,33 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 			break
 		}
 		start := i + j
-		end := start + markerLen
-		idx, ok := -1, end <= len(skel) && skel[start+len(guard)] == ':' && skel[end-1] == '~'
+		end := start + markerHead
+		idx, doc, parameter := -1, false, false
+		ok := end <= len(skel) && skel[start+len(guard)] == ':'
 		if ok {
-			var v uint32
-			_, err := fmt.Sscanf(string(skel[start+len(guard)+1:end-1]), "%08x", &v)
-			ok = err == nil && int(v) < len(s.blobs)
+			v, err := strconv.ParseUint(string(skel[start+len(guard)+1:end]), 16, 32)
+			ok = err == nil && v < uint64(len(s.blobs))
 			idx = int(v)
+		}
+		if ok {
+			suffix := "~"
+			if s.blobs[idx].parameter != nil && bytes.HasPrefix(skel[end:], []byte(parameterWitness)) {
+				parameter = true
+				suffix = parameterWitness
+			} else if s.blobs[idx].saved != 0 {
+				suffix = rawWitness
+				if bytes.HasPrefix(skel[end:], []byte(docWitness)) {
+					doc = true
+					suffix = docWitness
+				}
+			}
+			ok = bytes.HasPrefix(skel[end:], []byte(suffix))
+			end += len(suffix)
 		}
 		if !ok {
 			return nil, &Error{Status: 500, Code: "marker_unresolved", Hop: s.hop, Message: "spool marker could not be resolved; nothing was sent upstream"}
 		}
-		out = append(out, part{skel: skel[last:start], blob: -1}, part{blob: idx})
+		out = append(out, part{skel: skel[last:start], blob: -1}, part{blob: idx, doc: doc, parameter: parameter})
 		last, i = end, end
 	}
 	return append(out, part{skel: skel[last:], blob: -1}), nil
@@ -57,8 +74,12 @@ func (s *Spool) Size(skel []byte) (int64, error) {
 	}
 	var n int64
 	for _, p := range ps {
-		if p.blob >= 0 {
-			n += s.blobs[p.blob].n
+		if p.parameter {
+			n += s.blobs[p.blob].parameter.n
+		} else if p.doc {
+			n += s.blobs[p.blob].n - s.blobs[p.blob].saved
+		} else if p.blob >= 0 {
+			n += int64(len(s.blobs[p.blob].prefix)) + s.blobs[p.blob].n
 		} else {
 			n += int64(len(p.skel))
 		}
@@ -82,8 +103,21 @@ func (s *Spool) Reader(skel []byte) (io.Reader, int64, error) {
 			continue
 		}
 		seg := s.blobs[p.blob]
-		readers = append(readers, &blobReader{s: s, off: seg.off, end: seg.off + seg.n, dropped: seg.off})
-		n += seg.n
+		if seg.prefix != "" {
+			readers = append(readers, bytes.NewReader([]byte(seg.prefix)))
+			n += int64(len(seg.prefix))
+		}
+		if p.parameter {
+			seg.segment = *seg.parameter
+		}
+		src := &blobReader{s: s, off: seg.off, end: seg.off + seg.n, dropped: seg.off}
+		if p.doc {
+			readers = append(readers, &decodedBase64Reader{src: src})
+			n += seg.n - seg.saved
+		} else {
+			readers = append(readers, src)
+			n += seg.n
+		}
 	}
 	return io.MultiReader(readers...), n, nil
 }

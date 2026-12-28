@@ -12,6 +12,13 @@ const syncEvery = 8 << 20
 
 type segment struct{ off, n int64 }
 
+type blobSegment struct {
+	segment
+	prefix    string   // at most dataURLKeep bytes for unsplit canonical URLs
+	saved     int64    // raw bytes removed when JSON escapes in base64 are decoded
+	parameter *segment // optional slice of this same blob preceding ;base64,
+}
+
 // Spool owns one anonymous O_TMPFILE file holding the raw (still JSON-escaped) bytes of the
 // spooled string values of one request.
 type Spool struct {
@@ -21,7 +28,7 @@ type Spool struct {
 	hop     string
 	reserve int64
 	nonce   string
-	blobs   []segment
+	blobs   []blobSegment
 	size    int64
 	w       *spoolWriter
 	wbuf    []byte
@@ -76,7 +83,11 @@ func (s *Spool) BlobBytes() int64 {
 }
 
 func (s *Spool) marker(idx int) []byte {
-	return fmt.Appendf(nil, "%s%s:%08x~", MarkerPrefix, s.nonce, idx)
+	suffix := "~"
+	if s.blobs[idx].saved != 0 {
+		suffix = rawWitness
+	}
+	return fmt.Appendf(nil, "%s%s:%08x%s", MarkerPrefix, s.nonce, idx, suffix)
 }
 
 func (s *Spool) file() (*os.File, error) {

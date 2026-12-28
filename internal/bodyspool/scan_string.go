@@ -87,37 +87,33 @@ func (s *scanner) str(top int) error {
 
 // canonicalByte reports whether b encodes as itself under every JSON encoder the hop uses
 // (gjson/sjson raw, encoding/json with HTML escaping, serde): printable ASCII except '"', '\\',
-// '<', '>' and '&'. Only canonical strings stay spooled, so a translator that decodes and
-// re-encodes a media value produces the same bytes from the marker as from the original.
+// '<', '>' and '&'. Other bytes require an explicit replay codec or must stay inline.
 func canonicalByte(b byte) bool {
 	return b >= 0x20 && b < 0x7f && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&'
 }
 
-func canonical(p []byte) bool {
-	for _, b := range p {
-		if !canonicalByte(b) {
-			return false
-		}
-	}
-	return true
-}
-
-// spill keeps a short inline data: URL header, writes a marker, and streams the rest of the string
-// value to the spool. A value that turns out non-canonical (escapes, non-ASCII, HTML characters)
-// or truncated is copied back inline, where it counts against the inline-bytes limit. It is only
-// called outside a backslash escape.
+// spill retains visible URL delimiters and spools only ranges that can
+// replay both verbatim and after JSON re-encoding. Otherwise restore the
+// original bytes for inline accounting and parsing.
 func (s *scanner) spill(buf []byte) error {
 	keep := 0
+	var split *urlSplit
 	if bytes.HasPrefix(buf, dataPrefix) {
-		if i := bytes.IndexByte(buf[:min(len(buf), dataURLKeep)], ','); i >= 0 {
+		header := buf[:min(len(buf), dataURLKeep)]
+		if i := bytes.IndexByte(header, ','); i >= 0 {
 			keep = i + 1
+		} else if start := parameterStart(header); start > 0 {
+			keep = start
+			split = &urlSplit{}
 		}
 	}
 	for keep > 0 && (buf[keep-1] >= 0x80 || buf[keep-1] == '\\') { // never split a rune or an escape
 		keep--
 	}
-	if err := s.emitBytes(buf[:keep]); err != nil {
-		return err
+	if split == nil {
+		if err := s.emitBytes(buf[:keep]); err != nil {
+			return err
+		}
 	}
 	if s.sp == nil {
 		sp, err := newSpool(s.o.Dir, s.nonce, s.o.Reserve, s.o.Hop)
@@ -127,7 +123,15 @@ func (s *scanner) spill(buf []byte) error {
 		s.sp = sp
 	}
 	blob := s.sp.begin()
-	canon := canonical(buf[keep:])
+	canonical := split == nil || buf[keep-1] == ';'
+	canSplit := split != nil
+	check := func(c byte) {
+		canonical = canonical && canonicalByte(c)
+		canSplit = canSplit && split.accept(c)
+	}
+	for _, c := range buf[keep:] {
+		check(c)
+	}
 	if err := blob.write(buf[keep:]); err != nil {
 		return err
 	}
@@ -146,7 +150,7 @@ func (s *scanner) spill(buf []byte) error {
 			break
 		}
 		esc = !esc && b == '\\'
-		canon = canon && canonicalByte(b)
+		check(b)
 		if err := blob.writeByte(b); err != nil {
 			return err
 		}
@@ -155,9 +159,32 @@ func (s *scanner) spill(buf []byte) error {
 	if err != nil {
 		return err
 	}
-	if canon && closed {
-		s.sp.blobs = append(s.sp.blobs, seg)
-		if err := s.emitBytes(s.sp.marker(len(s.sp.blobs) - 1)); err != nil {
+	canSplit = canSplit && split.payload > int64(len(base64Boundary)) && split.payload < seg.n && split.escape.n == 0
+	entry := blobSegment{segment: seg}
+	if split != nil {
+		if !canSplit && canonical && closed {
+			// Not a base64 URL. Preserve the old single-marker representation.
+			entry.prefix = string(buf[:keep])
+		} else if err := s.emitBytes(buf[:keep]); err != nil {
+			return err
+		}
+	}
+	if (canSplit || canonical) && closed {
+		if canSplit {
+			entry.parameter = &segment{off: seg.off, n: split.payload - int64(len(base64Boundary))}
+			entry.off += split.payload
+			entry.n -= split.payload
+			entry.saved = split.saved
+		}
+		s.sp.blobs = append(s.sp.blobs, entry)
+		marker := s.sp.marker(len(s.sp.blobs) - 1)
+		if canSplit {
+			param := append(bytes.Clone(marker[:markerHead]), parameterWitness...)
+			if err := s.emitBytes(append(param, base64Boundary...)); err != nil {
+				return err
+			}
+		}
+		if err := s.emitBytes(marker); err != nil {
 			return err
 		}
 		return s.emit('"')

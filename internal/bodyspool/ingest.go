@@ -18,9 +18,9 @@ import (
 const MarkerPrefix = "~lrcblob:"
 
 const (
-	nonceHex  = 32
-	indexHex  = 8
-	markerLen = len(MarkerPrefix) + nonceHex + 1 + indexHex + 1
+	nonceHex   = 32
+	indexHex   = 8
+	markerHead = len(MarkerPrefix) + nonceHex + 1 + indexHex
 	// dataURLKeep bounds the inline data: URL header kept before the marker (media type for translators).
 	dataURLKeep = 256
 )

@@ -1639,6 +1639,11 @@ func (r *rootHasher) writeJSONString(s string) {
 // and canonical re-escape semantics with bounded stack memory.
 func (r *rootHasher) writeRawJSONString(rawInner []byte) {
 	r.writeByte('"')
+	r.writeRawJSONContent(rawInner)
+	r.writeByte('"')
+}
+
+func (r *rootHasher) writeRawJSONContent(rawInner []byte) {
 	i := 0
 	for i < len(rawInner) {
 		start := i
@@ -1671,7 +1676,30 @@ func (r *rootHasher) writeRawJSONString(rawInner []byte) {
 			r.writeMarshaledSegment(buf[:n])
 		}
 	}
-	r.writeByte('"')
+}
+
+// Preserve the same escape and surrogate boundaries as the inline identity path.
+func (r *rootHasher) writeRawJSONReader(reader io.Reader, left int64) error {
+	buf := make([]byte, 32<<10)
+	carry := 0
+	for {
+		n, err := io.ReadFull(reader, buf[carry:carry+min(int(left), len(buf)-carry)])
+		if err != nil {
+			return err
+		}
+		left -= int64(n)
+		n += carry
+		if left == 0 {
+			r.writeRawJSONContent(buf[:n])
+			return nil
+		}
+		end := 0
+		for end+12 <= n {
+			_, end = decodeNextRawJSONRune(buf[:n], end)
+		}
+		r.writeRawJSONContent(buf[:end])
+		carry = copy(buf, buf[end:n])
+	}
 }
 
 func (r *rootHasher) writePart(part rawCanonicalPart) {
@@ -1709,15 +1737,11 @@ func (r *rootHasher) writePart(part rawCanonicalPart) {
 	}
 	r.writeRawString(`,"value":`)
 	if part.hasRawValue {
-		if stream := bodyspool.SplicedFingerprint(part.valueRaw); stream != nil {
-			r.writeByte('"')
-			if _, err := io.Copy(r.h, stream); err != nil {
-				r.spoolFailed = true
-			}
-			r.writeByte('"')
-		} else {
-			r.writeRawJSONString(part.valueRaw)
+		r.writeByte('"')
+		if err := bodyspool.WriteSplicedFingerprint(part.valueRaw, r.writeRawJSONContent, r.writeRawJSONReader); err != nil {
+			r.spoolFailed = true
 		}
+		r.writeByte('"')
 	} else {
 		r.writeJSONString(part.valueLiteral)
 	}
