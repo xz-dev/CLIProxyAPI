@@ -44,7 +44,10 @@ func TestFirstSemicolon241(t *testing.T) {
 }
 
 func checkURLRanges(t *testing.T, prefix, params, media string) {
-	const sep = ";base64,"
+	checkRawURLRanges(t, prefix, params, ";base64,", media)
+}
+
+func checkRawURLRanges(t *testing.T, prefix, params, sep, media string) {
 	url := prefix + params + sep + media
 	for _, tc := range []struct {
 		name    string
@@ -69,7 +72,7 @@ func checkURLRanges(t *testing.T, prefix, params, media string) {
 				if !json.Valid(sk) || sp.Blobs() != 1 || sp.BlobBytes() != int64(len(params)+len(sep)+len(media)) || len(sk) > 512 || bytes.Count(sk, []byte(bodyspool.MarkerPrefix)) != 2 {
 					t.Fatal("expected two ranges in one blob")
 				}
-				if !bytes.Contains(sk, []byte(prefix)) || !bytes.Contains(sk, []byte(sep)) {
+				if !bytes.Contains(sk, []byte(prefix+bodyspool.MarkerPrefix)) || !bytes.Contains(sk, []byte(sep+bodyspool.MarkerPrefix)) {
 					t.Fatal("lost raw header")
 				}
 				if size == 1 {
@@ -89,7 +92,7 @@ func checkURLRanges(t *testing.T, prefix, params, media string) {
 					}
 				}
 				red := sp.Redact(sk)
-				if bytes.Contains(red, []byte(params[:30])) || bytes.Contains(red, []byte(media[:30])) || sp.Has(red) || len(red) != len(sk) {
+				if bytes.Count(red, []byte(bodyspool.MarkerPrefix+strings.Repeat("x", 32))) != 2 || bytes.Contains(red, []byte(params[:30])) || bytes.Contains(red, []byte(media[:30])) || sp.Has(red) || len(red) != len(sk) {
 					t.Fatal("redaction")
 				}
 				if a, b := sess.DeriveID(tc.from, raw, "trial"), sess.DeriveID(tc.from, sk, "trial"); a == "" || a != b || len(fingerprints(tc.from, raw)) == 0 || !reflect.DeepEqual(fingerprints(tc.from, raw), fingerprints(tc.from, sk)) {

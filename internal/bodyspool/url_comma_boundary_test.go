@@ -16,7 +16,15 @@ import (
 func TestURLCommaBoundary241(t *testing.T) {
 	const prefix = `data:image/png\u003bx=`
 	const sep = `;base64,`
-	for _, comma := range []int{len(prefix) + len(sep), 255, 256} {
+	checkURLCommaBoundary(t, prefix, sep, []int{len(prefix) + len(sep), 255, 256})
+}
+
+func TestURLDelimiterWindow342(t *testing.T) {
+	checkURLCommaBoundary(t, `data:image/png;x=`, `\u003Bbase64\u002c`, []int{255, 256})
+}
+
+func checkURLCommaBoundary(t *testing.T, prefix, sep string, offsets []int) {
+	for _, comma := range offsets {
 		header := prefix + strings.Repeat("1", comma+1-len(prefix)-len(sep)) + sep
 		for _, tc := range []struct {
 			name    string
