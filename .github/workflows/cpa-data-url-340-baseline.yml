@@ -1,0 +1,31 @@
+name: CPA production baseline package suite
+on:
+  push:
+    branches: [ci-cpa-data-url-340-baseline-test]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'xz-dev/CLIProxyAPI' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 6c19ca641ccebb0318d0427b4dd71a0b4d8b389e
+          persist-credentials: false
+      - name: Verify production source
+        run: test "$(git rev-parse HEAD)" = 6c19ca641ccebb0318d0427b4dd71a0b4d8b389e
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test patched packages and native plugin host
+        run: >-
+          go test -count=1
+          ./internal/bodyspool/ ./internal/config/ ./internal/util/ ./internal/api/...
+          ./sdk/api/handlers/... ./sdk/cliproxy/auth/ ./sdk/cliproxy/session/ ./sdk/cliproxy/usage/
+          ./internal/runtime/executor/... ./internal/pluginhost/
+
+      - name: Compile the server
+        run: go build -o "$RUNNER_TEMP/test-output" ./cmd/server
