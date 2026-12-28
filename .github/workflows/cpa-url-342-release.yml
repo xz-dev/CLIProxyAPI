@@ -1,0 +1,234 @@
+name: CPA escaped data URL verification and main image
+on:
+  push:
+    branches: [ci-cpa-url-342-release]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'xz-dev/CLIProxyAPI' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Require a single workflow-only commit and test its parent
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^@ | wc -l)" -eq 1
+          test "$(git diff --name-status HEAD^ HEAD)" = $'A\t.github/workflows/cpa-url-342-release.yml'
+          test "$(git rev-parse HEAD^)" = "efb9c9d53840948084a243f8487babb265ca7882"
+          echo "sha=$(git rev-parse HEAD^)" >> "$GITHUB_OUTPUT"
+          echo "Source: $(git rev-parse HEAD^)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Require inline-limit failures with passing unescaped controls on tests-only source
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=ee7ceb82dc34b5ef102c96fcfcca15b5f5bc5d48
+          tests=5f51e1c1eba894f0ef3e256d4fcb7644eea977e4
+          initial=81967c9ba9fbae650acdb68bca6816074821c9f3
+          fixed=efb9c9d53840948084a243f8487babb265ca7882
+          test "$(git rev-parse HEAD~9)" = "$base"
+          test "$(git rev-parse HEAD~8)" = "$tests"
+          test "$(git rev-parse HEAD^)" = "$fixed"
+          test "$(git rev-parse HEAD~7)" = "$initial"
+          git diff --exit-code "$tests" "$initial" -- '*_test.go'
+          git switch --detach "$tests"
+          log="$RUNNER_TEMP/red.jsonl"
+          status=0
+          go test -count=1 -json -run '^Test(EscapedParameter342|URLDelimiter342|URLScheme342|FirstSemicolon241)$' ./internal/bodyspool > "$log" || status=$?
+          cat "$log"
+          test "$status" = 1
+          jq -es '
+            [ .[] | select(.Action == "fail") | .Test ] as $failed |
+            [ .[] | select(.Action == "pass") | .Test ] as $passed |
+            [ .[] | select(.Action == "output" and (.Output | contains("request_too_large") and contains("inline-bytes limit of 65536 bytes"))) | .Test ] as $observed |
+            [ ("chat", "responses") as $api |
+              (("middle", "late") + "/" + (65535,65536,65537|tostring), "cross-chunk-and-after-T", "combined-269", "plain-payload") as $case |
+              "TestEscapedParameter342/\($case)/\($api)" ] as $expected |
+            [ ("chat", "responses") as $api | "TestURLDelimiter342/literal/\($api)",
+              (("literal", "lower", "upper") as $prefix | ("canonical", "mixed") as $tail | "TestFirstSemicolon241/\($prefix)/\($tail)/\($api)") ] as $controls |
+            ($expected|length)==18 and (($expected - $failed)==[]) and (($expected - $observed)==[]) and
+            (($controls - $passed)==[]) and all(.[]; .Action != "skip")
+          ' "$log"
+          followup=e0ae91a005e3a280cfaeae525fc10a639ce1c2ad
+          test "$(git rev-parse "$fixed~5")" = "$followup"
+          git diff --exit-code "$followup" "$fixed" -- internal/bodyspool/url_canonical_fallback_test.go sdk/cliproxy/session/spool_instruction_test.go
+          git switch --detach "$followup"
+          log="$RUNNER_TEMP/followup-red.jsonl"
+          status=0
+          go test -count=1 -json -run '^Test(URLCanonicalFallback342|SpoolInstructionPrefix342)$' ./internal/bodyspool ./sdk/cliproxy/session > "$log" || status=$?
+          cat "$log"
+          test "$status" = 1
+          jq -es '
+            . as $events |
+            def failed($test; $message):
+              any($events[]; .Test==$test and .Action=="fail") and
+              any($events[]; .Test==$test and .Action=="output" and (.Output | contains($message)));
+            [ ("escaped-scheme", "escaped-comma") as $kind | (31,256) as $end |
+              "TestURLCanonicalFallback342/\($kind)/\($end)/!" ] as $bad |
+            [ ("chat_system", "chat_developer", "responses_instructions") as $case |
+              "TestSpoolInstructionPrefix342/\($case)" ] as $identity |
+            all($bad[]; failed(.; "unsupported payload hidden")) and
+            all($identity[]; failed(.; "spooled instruction changed session identity")) and
+            ([ .[] | select(.Action=="pass" and (.Test // "" | startswith("TestURLCanonicalFallback342/"))) ] | length)==14 and
+            all(.[]; .Action != "skip")
+          ' "$log"
+          witness=18b29f62a63ee08489756c52592ef9443586ad31
+          test "$(git rev-parse "$fixed^")" = "$witness"
+          test "$(git rev-parse "$witness^")" = 06d28944fc2d3699fd4260d316b3d231d5b29b55
+          git diff --exit-code "$witness" "$fixed" -- '*_test.go'
+          git switch --detach "$witness"
+          log="$RUNNER_TEMP/witness-red.jsonl"
+          status=0
+          go test -count=1 -json -run '^TestSplitWitness342$/^(plain|escaped)$/^(plain|escaped)$/^(raw|reencoded)$/^parameter$' ./internal/bodyspool > "$log" || status=$?
+          cat "$log"
+          test "$status" = 1
+          jq -es '
+            [ .[] | select(.Action == "fail") | .Test ] as $failed |
+            [ .[] | select(.Action == "pass") | .Test ] as $passed |
+            [ .[] | select(.Action == "output" and (.Output | contains("accepted substitution offset=0 byte=7e sizeErr=<nil> readErr=<nil>"))) | .Test ] as $observed |
+            [ ("plain", "escaped") as $param | ("raw", "reencoded") as $view |
+              "TestSplitWitness342/\($param)/plain/\($view)/parameter" ] as $expected |
+            [ ("plain", "escaped") as $param | ("raw", "reencoded") as $view |
+              "TestSplitWitness342/\($param)/escaped/\($view)/parameter" ] as $controls |
+            (($expected - $failed)==[]) and (($expected - $observed)==[]) and
+            (($controls - $passed)==[]) and all(.[]; .Action != "skip")
+          ' "$log"
+          git switch --detach "$fixed"
+
+      - name: Require data URL, boundary, witness, translator and session regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 -json -run '^Test(URLDelimiter342|URLScheme342|SchemeFallback342|URLDelimiterWindow342|EscapedHeader258|EscapedHeaderFallback281|EscapedHeaderDamagedMarkers281|EscapedParameter342|ParameterThreshold342|ParameterFallback342|ParameterWitness342|FirstSemicolon241|FirstSemicolonFallback241|URLCommaBoundary241|LongCanonicalURLWithoutBase64|TranslatorsCommuteWithSpool|SpoolSessionText241|SpoolInstructionPrefix342|URLCanonicalFallback342|SplitWitness342|SplitWitnessCompatibility342)$' ./internal/bodyspool ./sdk/cliproxy/session | tee "$RUNNER_TEMP/cases.jsonl"
+          jq -es '
+            [ .[] | select(.Action == "pass") | .Test ] as $passed |
+            ([ ("plain", "escaped") as $param | ("plain", "escaped") as $payload |
+              ("raw", "reencoded") as $view | ("parameter", "payload") as $position |
+              "TestSplitWitness342/\($param)/\($payload)/\($view)/\($position)" ] +
+            [ ("plain", "escaped") as $param | ("plain", "escaped") as $payload |
+              ("chat", "responses") as $api | "TestSplitWitnessCompatibility342/\($param)/\($payload)/\($api)" ] +
+            [ ("literal", "escaped-comma", "escaped-scheme") as $kind |
+              ((if $kind=="literal" then 26 else 31 end),256,257) as $end | ("!", "A") as $tail |
+              "TestURLCanonicalFallback342/\($kind)/\($end)/\($tail)" ] +
+            [ ("chat_system", "chat_developer", "responses_instructions") as $case | "TestSpoolInstructionPrefix342/\($case)" ] +
+            [ ("chat", "responses") as $api |
+              ("literal", "semicolon", "comma", "both") as $sep | "TestURLDelimiter342/\($sep)/\($api)" ] +
+            [ ("chat", "responses") as $api | ("single", "all") as $scheme | "TestURLScheme342/\($scheme)/\($api)" ] +
+            [ ("nonhex", "not-data", "literal-backslash", "wrong-colon") as $case | "TestSchemeFallback342/\($case)" ] +
+            [ (255,256) as $comma | ("chat", "responses") as $api | ("canonical", "unicode", "slash", "short", "nonhex") as $tail |
+              "TestURLDelimiterWindow342/\($comma)/\($api)/\($tail)" ] +
+            [ ("scheme", "comma", "semi", "all", "compound") as $kind | (65535,65536,65537) as $n | ("chat", "responses") as $api |
+              "TestEscapedHeader258/\($kind)/\($n)/\($api)" ] +
+            [ ("nonhex", "unknown_escape", "short_before_quote", "bare_slash_eof", "partial_eof", "bad_semicolon",
+               "escaped_parameter", "false_start", "restart") as $case | "TestEscapedHeaderFallback281/\($case)" ] +
+            [ "TestEscapedHeaderDamagedMarkers281", "TestTranslatorsCommuteWithSpool" ] +
+            [ ("chat", "responses") as $api |
+              (("middle", "late") + "/" + (65535,65536,65537|tostring), "cross-chunk-and-after-T", "combined-269", "plain-payload") as $case |
+              "TestEscapedParameter342/\($case)/\($api)" ] +
+            [ (range(65535;65540),range(65549;65554)) as $n | "TestParameterThreshold342/\($n)" ] +
+            [ ("nonhex", "short", "unknown", "slash", "reserved", "nonascii", "name", "false-start", "restart") as $case |
+              "TestParameterFallback342/\($case)" ] +
+            [ ("raw", "reencoded") as $view | ("parameter", "payload") as $part | "TestParameterWitness342/\($view)/\($part)" ] +
+            [ ("chat", "responses") as $api | ("large", "small") as $size | "TestSpoolSessionText241/parameter_\($api)_\($size)" ] +
+            [ ("literal", "lower", "upper") as $prefix | ("canonical", "mixed") as $payload |
+              ("chat", "responses") as $api | "TestFirstSemicolon241/\($prefix)/\($payload)/\($api)" ] +
+            ["TestLongCanonicalURLWithoutBase64"] +
+            [ (30, 255, 256) as $comma | ("chat", "responses") as $api |
+              ("canonical", "unicode", "slash", "short", "nonhex") as $tail |
+              "TestURLCommaBoundary241/\($comma)/\($api)/\($tail)" ] +
+            [ ("oversized_key", "trimmed_key", "exact_key", "over_key", "chat_string",
+               "responses_text", "system_masks", "trimmed_sample", "trimmed_inline", "decoded_inline") as $case |
+              "TestSpoolSessionText241/\($case)" ] +
+            [ ("nonhex", "short", "quoted-backslash", "not-semicolon",
+               "payload-short", "payload-nonhex", "payload-not-base64") as $case |
+              "TestFirstSemicolonFallback241/\($case)" ]) as $required |
+            (($required - $passed) == []) and all(.[]; .Action != "skip")
+          ' "$RUNNER_TEMP/cases.jsonl"
+
+      - name: Test patched packages and native plugin host
+        id: suite
+        run: >-
+          go test -count=1
+          ./internal/bodyspool/ ./internal/config/ ./internal/util/ ./internal/api/...
+          ./sdk/api/handlers/... ./sdk/cliproxy/auth/ ./sdk/cliproxy/session/ ./sdk/cliproxy/usage/
+          ./internal/runtime/executor/... ./internal/pluginhost/
+
+      - name: Compile the server
+        if: ${{ !cancelled() && steps.suite.outcome != 'skipped' }}
+        run: go build -o "$RUNNER_TEMP/test-output" ./cmd/server
+
+      - name: Confirm verified source after tests
+        run: test "$(git rev-parse HEAD)" = "efb9c9d53840948084a243f8487babb265ca7882"
+
+  image:
+    if: github.ref == 'refs/heads/ci-cpa-url-342-release'
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: ${{ needs.verify.outputs.source }}
+      IMAGE: ghcr.io/xz-dev/cli-proxy-api
+      IMAGE_TAG: ci-${{ needs.verify.outputs.source }}-data-url
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Require promoted main to match the tested source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all --ignored)"
+          echo "BUILD_DATE=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish the tested main image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            VERSION=${{ env.IMAGE_TAG }}
+            COMMIT=${{ env.SOURCE_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/xz-dev/CLIProxyAPI
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+
+      - name: Record immutable image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Source: `%s`\nImage: `%s@%s`\n' "$SOURCE_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
