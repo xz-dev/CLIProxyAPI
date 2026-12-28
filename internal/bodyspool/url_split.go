@@ -152,8 +152,10 @@ func alphaNumeric(c byte) bool {
 	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9'
 }
 
+// MIME token punctuation shared with URL characters and stable under JSON
+// re-encoding. Leave HTML-sensitive '&' inline; ingest checks '%' triplets.
 func parameterEscapeByte(c byte) bool {
-	return alphaNumeric(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '%'
+	return alphaNumeric(c) || bytes.IndexByte([]byte("-._~%!$'*+"), c) >= 0
 }
 
 func base64Byte(c byte) bool {
