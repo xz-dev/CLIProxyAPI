@@ -12,11 +12,16 @@ const syncEvery = 8 << 20
 
 type segment struct{ off, n int64 }
 
+type urlParameter struct {
+	segment
+	saved int64
+}
+
 type blobSegment struct {
 	segment
-	prefix    string   // at most dataURLKeep bytes for unsplit canonical URLs
-	saved     int64    // raw bytes removed when JSON escapes in base64 are decoded
-	parameter *segment // optional slice of this same blob preceding ;base64,
+	prefix    string        // at most dataURLKeep bytes for unsplit canonical URLs
+	saved     int64         // raw bytes removed when JSON escapes in base64 are decoded
+	parameter *urlParameter // optional slice of this same blob preceding ;base64,
 }
 
 // Spool owns one anonymous O_TMPFILE file holding the raw (still JSON-escaped) bytes of the

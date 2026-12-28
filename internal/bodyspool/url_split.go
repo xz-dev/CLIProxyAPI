@@ -9,17 +9,51 @@ import (
 const (
 	base64Boundary   = ";base64,"
 	parameterWitness = "header:~"
+	// Keep the range tag distinct even after JSON decoding or a one-byte substitution.
+	parameterRaw = `par:\u0042<~`
+	parameterDoc = `par:B<~`
 	// JSON re-encoding turns the escaped A into a literal A. A translator
 	// copying the raw value needs the original spelling of the payload.
 	rawWitness = `\u0041<~`
 	docWitness = `A<~`
 )
 
+// schemeEnd returns the raw end of data:, zero on mismatch, or -1 for
+// an incomplete prefix. At most six raw bytes per ASCII character.
+func schemeEnd(raw []byte) int {
+	if bytes.HasPrefix(raw, dataPrefix) {
+		return len(dataPrefix)
+	}
+	i := 0
+	for _, want := range dataPrefix {
+		if i == len(raw) {
+			return -1
+		}
+		if raw[i] == want {
+			i++
+			continue
+		}
+		if raw[i] != '\\' {
+			return 0
+		}
+		if len(raw)-i < 6 {
+			return -1
+		}
+		if got, ok := unicodeASCII(raw[i : i+6]); !ok || got != want {
+			return 0
+		}
+		i += 6
+	}
+	return i
+}
+
 // Keep the MIME type and first delimiter visible. Translators split on
 // either the first semicolon or ;base64, and must see both boundaries.
-func parameterStart(header []byte) int {
-	for i := len(dataPrefix); i < len(header); i++ {
+func parameterStart(header []byte, scheme int) int {
+	for i := scheme; i < len(header); i++ {
 		switch header[i] {
+		case ',':
+			return 0
 		case ';':
 			return i + 1
 		case '\\':
@@ -38,14 +72,17 @@ func parameterStart(header []byte) int {
 
 type urlSplit struct {
 	seen, payload, saved int64
-	matched              int
-	escape               base64Escape
+	parameterSaved       int64
+	inValue              bool
+	matched, boundaryLen int
+	boundary             [6 * len(base64Boundary)]byte
+	escape               urlEscape
 }
 
 func (s *urlSplit) accept(c byte) bool {
 	if s.payload != 0 {
 		if c == '\\' || s.escape.n != 0 {
-			_, ok := s.escape.accept(c)
+			_, ok := s.escape.accept(c, false)
 			if s.escape.n != 0 {
 				s.saved++
 			}
@@ -54,12 +91,44 @@ func (s *urlSplit) accept(c byte) bool {
 		return base64Byte(c)
 	}
 	s.seen++
+	escaped := c == '\\' || s.escape.n != 0
+	if escaped {
+		var ok bool
+		c, ok = s.escape.decode(c)
+		if !ok || s.escape.n != 0 {
+			return ok
+		}
+	}
 	if c == ';' {
-		s.matched = 0
+		// An abandoned escaped delimiter cannot become a canonical parameter.
+		if s.boundaryLen != s.matched {
+			return false
+		}
+		s.inValue = false
+		s.matched, s.boundaryLen = 0, 0
 	}
 	if c != base64Boundary[s.matched] {
-		s.matched = 0
+		if s.boundaryLen != s.matched {
+			return false
+		}
+		s.matched, s.boundaryLen = 0, 0
+		if escaped {
+			if !s.inValue || !unreserved(c) {
+				return false
+			}
+			s.parameterSaved += 5
+			return true
+		}
+		if c == '=' {
+			s.inValue = true
+		}
 		return canonicalByte(c) && c != ','
+	}
+	if escaped {
+		s.boundaryLen += copy(s.boundary[s.boundaryLen:], s.escape.buf[:])
+	} else {
+		s.boundary[s.boundaryLen] = c
+		s.boundaryLen++
 	}
 	s.matched++
 	if s.matched == len(base64Boundary) {
@@ -68,18 +137,36 @@ func (s *urlSplit) accept(c byte) bool {
 	return true
 }
 
-func base64Byte(c byte) bool {
-	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '+' || c == '/' || c == '='
+func alphaNumeric(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9'
 }
 
-// Decode only complete JSON escapes for base64 ASCII. All other spellings
-// must stay inline for the original JSON parser, including malformed input.
-type base64Escape struct {
+func unreserved(c byte) bool {
+	return alphaNumeric(c) || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+func base64Byte(c byte) bool {
+	return alphaNumeric(c) || c == '+' || c == '/' || c == '='
+}
+
+// A complete escape is decoded before checking the alphabet of its range.
+type urlEscape struct {
 	buf [6]byte
 	n   int
 }
 
-func (e *base64Escape) accept(c byte) (byte, bool) {
+func (e *urlEscape) accept(c byte, parameter bool) (byte, bool) {
+	b, ok := e.decode(c)
+	if !ok || e.n != 0 {
+		return b, ok
+	}
+	if parameter {
+		return b, unreserved(b)
+	}
+	return b, base64Byte(b)
+}
+
+func (e *urlEscape) decode(c byte) (byte, bool) {
 	e.buf[e.n] = c
 	e.n++
 	if e.n == 2 && c == '/' {
@@ -90,27 +177,32 @@ func (e *base64Escape) accept(c byte) (byte, bool) {
 		return 0, true
 	}
 	e.n = 0
-	if string(e.buf[:4]) != `\u00` {
+	return unicodeASCII(e.buf[:])
+}
+
+func unicodeASCII(raw []byte) (byte, bool) {
+	if string(raw[:4]) != `\u00` {
 		return 0, false
 	}
 	var decoded [1]byte
-	_, err := hex.Decode(decoded[:], e.buf[4:])
-	return decoded[0], err == nil && base64Byte(decoded[0])
+	_, err := hex.Decode(decoded[:], raw[4:])
+	return decoded[0], err == nil && decoded[0] < 0x80
 }
 
-type decodedBase64Reader struct {
-	src    *blobReader
-	escape base64Escape
+type decodedURLReader struct {
+	src       *blobReader
+	parameter bool
+	escape    urlEscape
 }
 
-func (r *decodedBase64Reader) Read(p []byte) (int, error) {
+func (r *decodedURLReader) Read(p []byte) (int, error) {
 	for {
 		n, err := r.src.Read(p)
 		out := 0
 		for _, c := range p[:n] {
 			if c == '\\' || r.escape.n != 0 {
 				var ok bool
-				c, ok = r.escape.accept(c)
+				c, ok = r.escape.accept(c, r.parameter)
 				if !ok {
 					return out, io.ErrUnexpectedEOF
 				}

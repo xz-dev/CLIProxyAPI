@@ -71,13 +71,17 @@ func (s *scanner) str(top int) error {
 			continue
 		}
 		buf = append(buf, b)
-		if !keyOK && len(buf) >= len(dataPrefix) && !bytes.HasPrefix(buf, dataPrefix) {
-			candidate = false
-			if errEmit := s.emitBytes(buf); errEmit != nil {
-				return errEmit
+		if !keyOK && len(buf) >= len(dataPrefix) {
+			scheme := schemeEnd(buf)
+			if scheme == 0 {
+				candidate = false
+				if errEmit := s.emitBytes(buf); errEmit != nil {
+					return errEmit
+				}
+				buf = buf[:0]
+				continue
 			}
-			buf = buf[:0]
-			continue
+			keyOK = scheme > 0
 		}
 		if len(buf) >= s.o.Threshold && !esc && !s.collision {
 			return s.spill(buf)
@@ -98,19 +102,37 @@ func canonicalByte(b byte) bool {
 func (s *scanner) spill(buf []byte) error {
 	keep := 0
 	var split *urlSplit
-	if bytes.HasPrefix(buf, dataPrefix) {
+	scheme := schemeEnd(buf)
+	if scheme > 0 {
 		header := buf[:min(len(buf), dataURLKeep)]
-		if i := bytes.IndexByte(header, ','); i >= 0 {
-			keep = i + 1
-			// The whole header stays inline. Start the same escape decoder at
-			// the payload without introducing a second marker or changing limits.
-			start := parameterStart(header[:keep])
-			if start > 0 && start < keep-len(base64Boundary) && bytes.HasSuffix(header[:keep], []byte(base64Boundary)) {
-				split = &urlSplit{payload: int64(keep)}
+		start := parameterStart(header, scheme)
+		if start > 0 && bytes.IndexByte(header[start:], '\\') >= 0 {
+			// Recognize the same raw separator on either side of the inline window.
+			var probe urlSplit
+			for _, c := range header[start:] {
+				if !probe.accept(c) {
+					break
+				}
+				if probe.payload != 0 {
+					if probe.payload > int64(probe.boundaryLen) {
+						keep = start + int(probe.payload)
+						split = &urlSplit{payload: int64(keep)}
+					}
+					break
+				}
 			}
-		} else if start := parameterStart(header); start > 0 {
-			keep = start
-			split = &urlSplit{}
+		}
+		if keep == 0 {
+			if i := bytes.IndexByte(header, ','); i >= 0 {
+				keep = i + 1
+				// Preserve the existing short-header path even for opaque parameters.
+				if start > 0 && start < keep-len(base64Boundary) && bytes.HasSuffix(header[:keep], []byte(base64Boundary)) {
+					split = &urlSplit{payload: int64(keep)}
+				}
+			} else if start > 0 {
+				keep = start
+				split = &urlSplit{}
+			}
 		}
 	}
 	for keep > 0 && (buf[keep-1] >= 0x80 || buf[keep-1] == '\\') { // never split a rune or an escape
@@ -130,7 +152,7 @@ func (s *scanner) spill(buf []byte) error {
 		s.sp = sp
 	}
 	blob := s.sp.begin()
-	canonical := inlineHeader || buf[keep-1] == ';'
+	canonical := inlineHeader || (scheme == len(dataPrefix) && buf[keep-1] == ';')
 	validBase64 := split != nil
 	check := func(c byte) {
 		canonical = canonical && canonicalByte(c)
@@ -166,7 +188,7 @@ func (s *scanner) spill(buf []byte) error {
 	if err != nil {
 		return err
 	}
-	validBase64 = validBase64 && split.escape.n == 0 && (inlineHeader || (split.payload > int64(len(base64Boundary)) && split.payload < seg.n))
+	validBase64 = validBase64 && split.escape.n == 0 && (inlineHeader || (split.payload > int64(split.boundaryLen) && split.payload < seg.n))
 	canSplit := validBase64 && !inlineHeader
 	entry := blobSegment{segment: seg}
 	if !inlineHeader {
@@ -182,15 +204,22 @@ func (s *scanner) spill(buf []byte) error {
 			entry.saved = split.saved
 		}
 		if canSplit {
-			entry.parameter = &segment{off: seg.off, n: split.payload - int64(len(base64Boundary))}
+			entry.parameter = &urlParameter{
+				segment: segment{off: seg.off, n: split.payload - int64(split.boundaryLen)},
+				saved:   split.parameterSaved,
+			}
 			entry.off += split.payload
 			entry.n -= split.payload
 		}
 		s.sp.blobs = append(s.sp.blobs, entry)
 		marker := s.sp.marker(len(s.sp.blobs) - 1)
 		if canSplit {
-			param := append(bytes.Clone(marker[:markerHead]), parameterWitness...)
-			if err := s.emitBytes(append(param, base64Boundary...)); err != nil {
+			suffix := parameterWitness
+			if split.parameterSaved != 0 {
+				suffix = parameterRaw
+			}
+			param := append(bytes.Clone(marker[:markerHead]), suffix...)
+			if err := s.emitBytes(append(param, split.boundary[:split.boundaryLen]...)); err != nil {
 				return err
 			}
 		}

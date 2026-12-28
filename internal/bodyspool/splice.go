@@ -39,10 +39,15 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 		}
 		if ok {
 			suffix := "~"
-			if s.blobs[idx].parameter != nil && bytes.HasPrefix(skel[end:], []byte(parameterWitness)) {
-				parameter = true
-				suffix = parameterWitness
-			} else if s.blobs[idx].saved != 0 {
+			param := s.blobs[idx].parameter
+			switch {
+			case param != nil && param.saved == 0 && bytes.HasPrefix(skel[end:], []byte(parameterWitness)):
+				parameter, suffix = true, parameterWitness
+			case param != nil && param.saved != 0 && bytes.HasPrefix(skel[end:], []byte(parameterRaw)):
+				parameter, suffix = true, parameterRaw
+			case param != nil && param.saved != 0 && bytes.HasPrefix(skel[end:], []byte(parameterDoc)):
+				parameter, doc, suffix = true, true, parameterDoc
+			case s.blobs[idx].saved != 0:
 				suffix = rawWitness
 				if bytes.HasPrefix(skel[end:], []byte(docWitness)) {
 					doc = true
@@ -75,7 +80,11 @@ func (s *Spool) Size(skel []byte) (int64, error) {
 	var n int64
 	for _, p := range ps {
 		if p.parameter {
-			n += s.blobs[p.blob].parameter.n
+			param := s.blobs[p.blob].parameter
+			n += param.n
+			if p.doc {
+				n -= param.saved
+			}
 		} else if p.doc {
 			n += s.blobs[p.blob].n - s.blobs[p.blob].saved
 		} else if p.blob >= 0 {
@@ -108,11 +117,11 @@ func (s *Spool) Reader(skel []byte) (io.Reader, int64, error) {
 			n += int64(len(seg.prefix))
 		}
 		if p.parameter {
-			seg.segment = *seg.parameter
+			seg.segment, seg.saved = seg.parameter.segment, seg.parameter.saved
 		}
 		src := &blobReader{s: s, off: seg.off, end: seg.off + seg.n, dropped: seg.off}
 		if p.doc {
-			readers = append(readers, &decodedBase64Reader{src: src})
+			readers = append(readers, &decodedURLReader{src: src, parameter: p.parameter})
 			n += seg.n - seg.saved
 		} else {
 			readers = append(readers, src)
