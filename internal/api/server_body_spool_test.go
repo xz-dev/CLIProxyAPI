@@ -20,6 +20,7 @@ import (
 )
 
 type spoolSeen struct {
+	dispatches   int
 	ticketHeader string
 	skeleton     []byte
 	blobs        int
@@ -49,6 +50,7 @@ func spoolEngine(t *testing.T, ledger string) (*gin.Engine, *spoolSeen) {
 			c.String(http.StatusBadRequest, err.Error())
 			return
 		}
+		seen.dispatches++
 		seen.ticketHeader = c.Request.Header.Get(bodyspool.TicketHeader)
 		seen.skeleton = raw
 		if v, ok := c.Get(bodyspool.GinKey); ok {
