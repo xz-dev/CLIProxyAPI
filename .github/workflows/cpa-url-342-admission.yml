@@ -1,0 +1,56 @@
+name: CPA percent default HTTP admission
+on:
+  push:
+    branches: [ci-cpa-url-342-admission-test]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'xz-dev/CLIProxyAPI' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compare identical streamed Responses requests using the default limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=efb9c9d53840948084a243f8487babb265ca7882
+          candidate=55ce0bfcb3252b6e4f99e97b12bf7ec6274f3ca5
+          tests=17dd60f5170f480b991426cb5e8769df1b0ec298
+          test "$(git rev-parse HEAD^)" = "$tests"
+          test "$(git rev-parse "$tests^")" = "$candidate"
+          test "$(git rev-parse "$candidate~2")" = "$base"
+          patch="$RUNNER_TEMP/admission.patch"
+          git diff "$candidate" "$tests" -- internal/api/server_body_spool_test.go internal/api/server_percent_limit_test.go > "$patch"
+          failed=0
+          for sha in "$base" "$candidate"; do
+            git switch --detach "$sha"
+            test "$(git rev-parse HEAD)" = "$sha"
+            git apply --index --whitespace=error "$patch"
+            git diff --exit-code "$tests" -- internal/api/server_body_spool_test.go internal/api/server_percent_limit_test.go
+            baseline=0
+            if [[ "$sha" == "$base" ]]; then baseline=1; fi
+            echo "HTTP admission source=$sha baseline=$baseline"
+            log="$RUNNER_TEMP/$sha.jsonl"
+            CPA_EXPECT_INLINE_PERCENT=$baseline go test -count=1 -json -run '^TestPercentSpoolDefaultAdmission342$' ./internal/api > "$log" || failed=1
+            jq -r 'select(.Action=="output" and (.Output|test("status=|code=|FAIL|server_percent_limit_test.go:"))) | [.Test,.Output] | @tsv' "$log"
+            jq -es --argjson old "$baseline" '
+              [ ("literal","escaped") as $token | (8388608,16777216) as $cap |
+                (131072,8388607,8388608,8388609,16777215,16777216,16777217) as $size |
+                "TestPercentSpoolDefaultAdmission342/\($token)/\($cap)/\($size)" ] as $expected |
+              [ .[] | select(.Action=="pass") | .Test ] as $passed |
+              ([ .[] | select(.Action=="output" and (.Output|contains("status=413 dispatches=0"))) ] | length) == (5*$old) and
+              ([ .[] | select(.Action=="output" and (.Output|contains("status=200 dispatches=1"))) ] | length) == (28-5*$old) and
+              (($expected - $passed)==[]) and all(.[]; .Action!="fail" and .Action!="skip")
+            ' "$log" || failed=1
+            git apply -R --index "$patch"
+          done
+          exit "$failed"
