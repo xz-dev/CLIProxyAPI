@@ -382,6 +382,13 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 	return &cliproxyexecutor.StreamResult{Headers: firstEvent.Headers.Clone(), Chunks: out}, nil
 }
 
+// The relay confirmed the malformed call and its Claude error event was sent
+// before downstream cancellation could race the separate terminal error.
+type aiStudioMalformedFunctionCall struct{ statusErr }
+
+func (aiStudioMalformedFunctionCall) ConfirmedMalformedFunctionCall() {}
+func (e aiStudioMalformedFunctionCall) Unwrap() error                 { return e.statusErr }
+
 func (e *AIStudioExecutor) consumeStream(
 	ctx context.Context,
 	cancelStream context.CancelFunc,
@@ -449,7 +456,13 @@ func (e *AIStudioExecutor) consumeStream(
 		metadataLogged := false
 		zeroOutputGuard := helps.NewGeminiZeroOutputStreamGuard(false, responseFormat)
 		failZeroOutput := func(finishReason string) bool {
-			streamErr = newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
+			failure := newGeminiZeroOutputStatusErr(helps.GeminiZeroOutputErrorMessage(responseFormat, finishReason))
+			if streamErr != nil && zeroOutputGuard.Emitted() && responseFormat == sdktranslator.FormatClaude &&
+				strings.EqualFold(finishReason, "MALFORMED_FUNCTION_CALL") {
+				streamErr = aiStudioMalformedFunctionCall{failure}
+			} else {
+				streamErr = failure
+			}
 			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 			return false

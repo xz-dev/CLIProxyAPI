@@ -267,6 +267,14 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	// AI Studio emits the Claude SSE error before its terminal 502. Count that
+	// confirmed failure even if the client disconnected on receipt of the SSE.
+	if provider == "aistudio" {
+		var confirmed interface{ ConfirmedMalformedFunctionCall() }
+		if errors.As(err, &confirmed) {
+			return true
+		}
+	}
 	if retryAfterFromError(err) != nil {
 		return true
 	}
