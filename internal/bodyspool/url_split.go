@@ -74,6 +74,7 @@ type urlSplit struct {
 	seen, payload, saved int64
 	parameterSaved       int64
 	inValue              bool
+	percentDigits        uint8
 	matched, boundaryLen int
 	boundary             [6 * len(base64Boundary)]byte
 	escape               urlEscape
@@ -99,6 +100,13 @@ func (s *urlSplit) accept(c byte) bool {
 			return ok
 		}
 	}
+	// Preserve %HH as URL text. Only the JSON escaping is removed on replay.
+	if s.percentDigits != 0 {
+		if bytes.IndexByte([]byte("0123456789abcdefABCDEF"), c) < 0 {
+			return false
+		}
+		s.percentDigits--
+	}
 	if c == ';' {
 		// An abandoned escaped delimiter cannot become a canonical parameter.
 		if s.boundaryLen != s.matched {
@@ -113,8 +121,11 @@ func (s *urlSplit) accept(c byte) bool {
 		}
 		s.matched, s.boundaryLen = 0, 0
 		if escaped {
-			if !s.inValue || !unreserved(c) {
+			if !s.inValue || !parameterEscapeByte(c) {
 				return false
+			}
+			if c == '%' {
+				s.percentDigits = 2
 			}
 			s.parameterSaved += 5
 			return true
@@ -141,8 +152,8 @@ func alphaNumeric(c byte) bool {
 	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9'
 }
 
-func unreserved(c byte) bool {
-	return alphaNumeric(c) || c == '-' || c == '.' || c == '_' || c == '~'
+func parameterEscapeByte(c byte) bool {
+	return alphaNumeric(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '%'
 }
 
 func base64Byte(c byte) bool {
@@ -161,7 +172,7 @@ func (e *urlEscape) accept(c byte, parameter bool) (byte, bool) {
 		return b, ok
 	}
 	if parameter {
-		return b, unreserved(b)
+		return b, parameterEscapeByte(b)
 	}
 	return b, base64Byte(b)
 }
