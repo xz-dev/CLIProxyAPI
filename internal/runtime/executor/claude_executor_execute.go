@@ -85,6 +85,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	ctx = helps.WithClaudeContinuityContext(ctx, continuityCtx)
 	ctx = helps.WithIncomingHeaders(ctx, incomingHeaders)
 	ctx = helps.WithClaudeExecutionMetadata(ctx, helps.ClaudeRequestHasExecutionMetadata(opts.Metadata, req.Metadata))
+	ctx = helps.WithClaudeExplicitSession(ctx, helps.ClaudeHasExplicitSessionIdentity(incomingHeaders, originalPayload, req.Payload, confirmedClaudeCode, opts.Metadata, req.Metadata))
 	if claudeSessionID != "" {
 		ctx = helps.WithClaudeSessionID(ctx, claudeSessionID)
 	}
@@ -152,12 +153,18 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	if continuityCtx.Initialized {
 		diagnosticsState = claudeDiagnosticsRequestState{
-			key:         continuityCtx.Key,
-			sequence:    continuityCtx.Sequence,
-			promptID:    continuityCtx.PromptID,
-			promptIndex: continuityCtx.PromptIndex,
-			turnIndex:   continuityCtx.TurnIndex,
-			hasCounters: true,
+			key:                   continuityCtx.Key,
+			sequence:              continuityCtx.Sequence,
+			promptID:              continuityCtx.PromptID,
+			promptIndex:           continuityCtx.PromptIndex,
+			turnIndex:             continuityCtx.TurnIndex,
+			hasCounters:           true,
+			requestHash:           continuityCtx.RequestHash,
+			matchHistoryLineage:   continuityCtx.MatchHistoryLineage,
+			sentPreviousMessageID: continuityCtx.PreviousMessageID,
+			sentPreviousRequestID: continuityCtx.PreviousRequestID,
+			isReplay:              continuityCtx.IsReplay,
+			replayBaseSequence:    continuityCtx.ReplayBaseSequence,
 		}
 	}
 	contextManagementState := claudeCodeContextManagementState{
@@ -168,12 +175,14 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		contextManagementState.automaticallyInjected = injectClaudeCodeContextManagementDoc(doc)
 	}
 	diagnosticsEligible := isAnthropicUpstreamBase(baseURL) && fp.InjectDiagnostics && !isProbeOrHelper && !claudeCodeDetection.HelperProfile && (cloaked || (passthroughFirstParty && !doc.Get("diagnostics").Exists()))
+	placeSynthesizedDiagnosticsBeforeStream := false
 	if diagnosticsEligible {
 		if continuityCtx.Initialized {
 			diagnosticsState = injectClaudeDiagnosticsWithContinuityDoc(doc, *continuityCtx)
 		} else {
 			diagnosticsState = injectClaudeDiagnosticsDoc(doc, auth, claudeSessionID)
 		}
+		placeSynthesizedDiagnosticsBeforeStream = !cloaked && diagnosticsState.key != ""
 	}
 
 	ensureModelMaxTokensDoc(doc, baseModel)
@@ -302,6 +311,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	extraBetas, _ = extractAndRemoveBetasDoc(doc)
 	bodyForUpstream := doc.Bytes()
+	if cloaked {
+		bodyForUpstream = helps.OrderClaudeTopLevelKeysBytes(bodyForUpstream)
+	} else if placeSynthesizedDiagnosticsBeforeStream {
+		bodyForUpstream = helps.MoveClaudeTopLevelKeyBeforeBytes(bodyForUpstream, "diagnostics", "stream")
+	}
 	body = bodyForUpstream
 	bodyForTranslation := bodyForUpstream
 	advisorState.FilterUnknownIDsFromFinalBody(bodyForUpstream)
@@ -427,7 +441,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		}
 		threadMessageID = claudeMessageIDFromSSE(data)
 		if msgID := threadMessageID; msgID != "" {
-			commitClaudeContinuity(diagnosticsState, msgID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))
+			respContentHash := ""
+			if diagnosticsState.matchHistoryLineage {
+				respContentHash = helps.ClaudeContinuityResponseContentHashFromSSE(data, oauthToolNamesReverseMap)
+			}
+			commitClaudeContinuityWithResponse(diagnosticsState, msgID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respContentHash)
 			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, msgID)
 		}
 		lines := bytes.Split(data, []byte("\n"))
@@ -469,7 +487,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	} else {
 		messageID := claudeMessageIDFromResponse(data)
 		threadMessageID = messageID
-		commitClaudeContinuity(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"))
+		respContentHash := ""
+		if diagnosticsState.matchHistoryLineage {
+			respContentHash = helps.ClaudeContinuityResponseContentHashFromJSON(data, oauthToolNamesReverseMap)
+		}
+		commitClaudeContinuityWithResponse(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), respContentHash)
 		e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
 		reporter.ObserveResponseModel(data)
 		var errRestore error

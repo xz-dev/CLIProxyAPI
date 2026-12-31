@@ -401,7 +401,7 @@ func (e *AIStudioExecutor) consumeStream(
 	firstEvent wsrelay.StreamEvent,
 	wsStream <-chan wsrelay.StreamEvent,
 ) <-chan cliproxyexecutor.StreamChunk {
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	go func(first wsrelay.StreamEvent) {
 		defer close(out)
 		if cancelStream != nil {
@@ -442,6 +442,9 @@ func (e *AIStudioExecutor) consumeStream(
 		}()
 		var streamErr error
 		defer func() {
+			if streamErr != nil {
+				observePendingRelayUsage()
+			}
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 		}()
 		var param any
@@ -480,8 +483,12 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			for i := range lines {
 				spaced := ensureColonSpacedJSON(lines[i])
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             spaced,
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: spaced}:
+				case out <- chunk:
 					if len(spaced) > 0 {
 						zeroOutputGuard.MarkEmitted()
 					}
@@ -573,8 +580,12 @@ func (e *AIStudioExecutor) consumeStream(
 			})
 			commitReplay()
 			for _, line := range lines {
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             ensureColonSpacedJSON(line),
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, line),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(line)}:
+				case out <- chunk:
 				case <-ctx.Done():
 					return
 				}
@@ -618,6 +629,10 @@ func (e *AIStudioExecutor) consumeStream(
 				}
 			case wsrelay.MessageTypeStreamEnd:
 				if ctx != nil && ctx.Err() != nil {
+					observePendingRelayUsage()
+					if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
+						return false
+					}
 					publishStreamFailure(ctx.Err())
 					return false
 				}
@@ -699,8 +714,12 @@ func (e *AIStudioExecutor) consumeStream(
 				})
 				commitReplay()
 				for i := range lines {
+					chunk := cliproxyexecutor.StreamChunk{
+						Payload:             ensureColonSpacedJSON(lines[i]),
+						PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+					}
 					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(lines[i])}:
+					case out <- chunk:
 					case <-ctx.Done():
 						return false
 					}
@@ -761,6 +780,9 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 		}
 		_ = helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+		if streamErr != nil {
+			observePendingRelayUsage()
+		}
 		_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 	}(firstEvent)
 	return out
