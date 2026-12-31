@@ -124,6 +124,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"sdk/cliproxy/auth/conductor_home.go":                           {1, "shifts creditsCandidateEntry structs inside a local slice to prioritize the session-bound auth; no byte of any JSON payload is rewritten"},
 	"sdk/cliproxy/auth/selector_weighted.go":                        {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
 	"internal/bodyspool/spool.go":                                   {1, "fills the spool's private write buffer (wbuf) before writing it to the spool file; no payload or GJSON result aliases it"},
+	"internal/bodyspool/media.go":                                   {1, "mediaReader.Read copies its private encoded scalar into the caller's output slice, not the source JSON; it retains no reference to the output"},
 	"internal/bodyspool/url_split.go":                               {1, "copies a raw delimiter escape into a private fixed-size boundary array; no request buffer or JSON result aliases it"},
 	"sdk/cliproxy/session/identity.go":                              {1, "copies string chunks into a private rootHasher scratch buffer for SHA-256; no JSON result aliases it"},
 	"sdk/cliproxy/session/spool_text.go":                            {2, "copies full or sparse text into a freshly allocated private sample before string conversion; no request buffer or JSON result aliases it"},

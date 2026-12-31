@@ -20,6 +20,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -28,6 +29,7 @@ type prewarmSessionTrackingExecutor struct {
 	provider string
 
 	mu                 sync.Mutex
+	lastStreamCtx      context.Context
 	streamCalls        int
 	payloads           [][]byte
 	models             []string
@@ -46,6 +48,7 @@ func (e *prewarmSessionTrackingExecutor) Execute(context.Context, *coreauth.Auth
 
 func (e *prewarmSessionTrackingExecutor) ExecuteStream(ctx context.Context, _ *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) (*coreexecutor.StreamResult, error) {
 	e.mu.Lock()
+	e.lastStreamCtx = ctx
 	e.streamCalls++
 	callNum := e.streamCalls
 	e.payloads = append(e.payloads, bytes.Clone(req.Payload))
@@ -734,6 +737,20 @@ func TestResponsesWebsocketLocalPrewarmAfterWSSwitchToPluginRoute(t *testing.T) 
 		}
 		if got := ojson.GetBytesNoCopy(resp3, "type").String(); got != wsEventTypeCompleted {
 			t.Fatalf("turn 3 type = %q, want %q", got, wsEventTypeCompleted)
+		}
+
+		// ReadMessage can return before the server releases writeMu. A disconnect
+		// during a write deliberately hard-closes the socket without a close frame.
+		codexExec.mu.Lock()
+		calls, streamCtx := codexExec.streamCalls, codexExec.lastStreamCtx
+		codexExec.mu.Unlock()
+		if calls != 2 {
+			t.Fatalf("native WS calls after reentry = %d, want 2", calls)
+		}
+		deliveryCtx, cancel := context.WithTimeout(context.WithoutCancel(streamCtx), 5*time.Second)
+		defer cancel()
+		if err, ok := usage.WaitStreamDelivery(deliveryCtx); !ok || err != nil {
+			t.Fatalf("turn 3 delivery: ok=%v, err=%v", ok, err)
 		}
 
 		// Trigger an upstream disconnect on the replacement session channel and verify downstream receives 1009.
