@@ -12,6 +12,7 @@ type part struct {
 	blob      int
 	doc       bool
 	parameter bool
+	view      mediaView
 }
 
 // parts resolves every marker of this spool's nonce in skel. A marker that carries the nonce but
@@ -37,7 +38,12 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 			ok = err == nil && v < uint64(len(s.blobs))
 			idx = int(v)
 		}
-		if ok {
+		var view mediaView
+		if ok && s.blobs[idx].views != nil {
+			var size int
+			view, size, ok = mediaWitness(skel[end:])
+			end += size
+		} else if ok {
 			blob := &s.blobs[idx]
 			suffix := blob.payloadWitness()
 			param := blob.parameter
@@ -46,8 +52,12 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 				parameter, suffix = true, parameterWitness
 			case param != nil && param.saved != 0 && bytes.HasPrefix(skel[end:], []byte(parameterRaw)):
 				parameter, suffix = true, parameterRaw
+			case param != nil && param.saved != 0 && bytes.HasPrefix(skel[end:], []byte(parameterHTML)):
+				parameter, doc, suffix = true, true, parameterHTML
 			case param != nil && param.saved != 0 && bytes.HasPrefix(skel[end:], []byte(parameterDoc)):
 				parameter, doc, suffix = true, true, parameterDoc
+			case blob.saved != 0 && bytes.HasPrefix(skel[end:], []byte(htmlWitness)):
+				doc, suffix = true, htmlWitness
 			case blob.saved != 0 && bytes.HasPrefix(skel[end:], []byte(docWitness)):
 				doc, suffix = true, docWitness
 			}
@@ -57,7 +67,7 @@ func (s *Spool) parts(skel []byte) ([]part, error) {
 		if !ok {
 			return nil, &Error{Status: 500, Code: "marker_unresolved", Hop: s.hop, Message: "spool marker could not be resolved; nothing was sent upstream"}
 		}
-		out = append(out, part{skel: skel[last:start], blob: -1}, part{blob: idx, doc: doc, parameter: parameter})
+		out = append(out, part{skel: skel[last:start], blob: -1}, part{blob: idx, doc: doc, parameter: parameter, view: view})
 		last, i = end, end
 	}
 	return append(out, part{skel: skel[last:], blob: -1}), nil
@@ -76,7 +86,9 @@ func (s *Spool) Size(skel []byte) (int64, error) {
 	}
 	var n int64
 	for _, p := range ps {
-		if p.parameter {
+		if p.view != original {
+			n += s.blobs[p.blob].views[p.view]
+		} else if p.parameter {
 			param := s.blobs[p.blob].parameter
 			n += param.n
 			if p.doc {
@@ -117,7 +129,10 @@ func (s *Spool) Reader(skel []byte) (io.Reader, int64, error) {
 			seg.segment, seg.saved = seg.parameter.segment, seg.parameter.saved
 		}
 		src := &blobReader{s: s, off: seg.off, end: seg.off + seg.n, dropped: seg.off}
-		if p.doc {
+		if p.view != original {
+			readers = append(readers, &mediaReader{src: src, view: p.view})
+			n += seg.views[p.view]
+		} else if p.doc {
 			readers = append(readers, &decodedURLReader{src: src, parameter: p.parameter})
 			n += seg.n - seg.saved
 		} else {

@@ -10,12 +10,14 @@ const (
 	base64Boundary   = ";base64,"
 	parameterWitness = "header:~"
 	// Keep the range tag distinct even after JSON decoding or a one-byte substitution.
-	parameterRaw = `par:\u0042<~`
-	parameterDoc = `par:B<~`
+	parameterRaw  = `par:\u0042<~`
+	parameterDoc  = `par:B<~`
+	parameterHTML = `par:B\u003c~`
 	// JSON re-encoding turns the escaped A into a literal A. A translator
 	// copying the raw value needs the original spelling of the payload.
-	rawWitness = `\u0041<~`
-	docWitness = `A<~`
+	rawWitness  = `\u0041<~`
+	docWitness  = `A<~`
+	htmlWitness = `A\u003c~`
 )
 
 // schemeEnd returns the raw end of data:, zero on mismatch, or -1 for
@@ -73,6 +75,7 @@ func parameterStart(header []byte, scheme int) int {
 type urlSplit struct {
 	seen, payload, saved int64
 	parameterSaved       int64
+	bare                 bool
 	inValue              bool
 	percentDigits        uint8
 	matched, boundaryLen int
@@ -81,8 +84,12 @@ type urlSplit struct {
 }
 
 func (s *urlSplit) accept(c byte) bool {
-	if s.payload != 0 {
+	if s.bare || s.payload != 0 {
 		if c == '\\' || s.escape.n != 0 {
+			// Keep short escapes inline outside an explicit base64 URL.
+			if s.bare && s.escape.n == 1 && c != 'u' {
+				return false
+			}
 			_, ok := s.escape.accept(c, false)
 			if s.escape.n != 0 {
 				s.saved++

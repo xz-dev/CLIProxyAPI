@@ -84,7 +84,8 @@ func (s *scanner) str(top int) error {
 			keyOK = scheme > 0
 		}
 		if len(buf) >= s.o.Threshold && !esc && !s.collision {
-			return s.spill(buf)
+			contentImage := top >= 1 && inObject && !s.stack[top-1].object && s.stack[top-1].key == "content" && string(s.lastKey) == "image_url"
+			return s.spill(buf, contentImage)
 		}
 	}
 }
@@ -99,7 +100,7 @@ func canonicalByte(b byte) bool {
 // spill retains visible URL delimiters and spools only ranges that can
 // replay both verbatim and after JSON re-encoding. Otherwise restore the
 // original bytes for inline accounting and parsing.
-func (s *scanner) spill(buf []byte) error {
+func (s *scanner) spill(buf []byte, contentImage bool) error {
 	keep := 0
 	var split *urlSplit
 	scheme := schemeEnd(buf)
@@ -138,7 +139,12 @@ func (s *scanner) spill(buf []byte) error {
 	for keep > 0 && (buf[keep-1] >= 0x80 || buf[keep-1] == '\\') { // never split a rune or an escape
 		keep--
 	}
-	inlineHeader := split == nil || split.payload != 0
+	// Bare media has no URL delimiters. Reuse the streaming payload codec
+	// only when the entire decoded value uses the base64 alphabet.
+	if scheme == 0 {
+		split = &urlSplit{bare: true}
+	}
+	inlineHeader := split == nil || split.bare || split.payload != 0
 	if inlineHeader {
 		if err := s.emitBytes(buf[:keep]); err != nil {
 			return err
@@ -200,7 +206,13 @@ func (s *scanner) spill(buf []byte) error {
 			return err
 		}
 	}
-	if (validBase64 || canonical) && closed {
+	if closed && contentImage && scheme == 0 && !validBase64 && !canonical && seg.n > int64(markerHead+len(rawMedia)) {
+		entry.views, err = measureMedia(s.sp, seg)
+		if err != nil {
+			return err
+		}
+	}
+	if (validBase64 || canonical || entry.views != nil) && closed {
 		if validBase64 {
 			entry.saved = split.saved
 		}
@@ -211,6 +223,9 @@ func (s *scanner) spill(buf []byte) error {
 			}
 			entry.off += split.payload
 			entry.n -= split.payload
+		}
+		if entry.views != nil {
+			entry.n = entry.views[original]
 		}
 		s.sp.blobs = append(s.sp.blobs, entry)
 		marker := s.sp.marker(len(s.sp.blobs) - 1)
@@ -226,6 +241,11 @@ func (s *scanner) spill(buf []byte) error {
 		}
 		if err := s.emitBytes(marker); err != nil {
 			return err
+		}
+		if entry.views != nil && entry.n < seg.n {
+			if err := s.inline(segment{off: seg.off + entry.n, n: seg.n - entry.n}); err != nil {
+				return err
+			}
 		}
 		return s.emit('"')
 	}

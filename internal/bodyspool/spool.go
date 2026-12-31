@@ -21,6 +21,7 @@ type blobSegment struct {
 	segment
 	prefix    string        // at most dataURLKeep bytes for unsplit canonical URLs
 	saved     int64         // raw bytes removed when JSON escapes in base64 are decoded
+	views     *viewSizes    // noncanonical image inside a content array
 	parameter *urlParameter // optional slice of this same blob preceding ;base64,
 }
 
@@ -91,6 +92,9 @@ func (s *Spool) BlobBytes() int64 {
 }
 
 func (b *blobSegment) payloadWitness() string {
+	if b.views != nil {
+		return rawMedia
+	}
 	if b.saved != 0 {
 		return rawWitness
 	}
