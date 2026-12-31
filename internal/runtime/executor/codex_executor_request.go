@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -355,11 +356,21 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
 			if sp.Has(body) {
-				n, open, err := sp.Derive(body, plainLen, codexZstdFill)
-				if err != nil {
+				n, open, err := sp.Derive(body, plainLen, func(dst io.Writer, src io.Reader) error {
+					budget := &codexZstdBudget{dst: dst, left: plainLen}
+					if err := codexZstdFill(budget, src); err != nil {
+						return err
+					}
+					if budget.left == 0 {
+						return errCodexZstdNoBenefit
+					}
+					return nil
+				})
+				// A joined rollback failure must not select the plain fallback.
+				if err != nil && err != errCodexZstdNoBenefit {
 					return nil, err
 				}
-				if n < plainLen {
+				if err == nil {
 					httpReq, err = bodyspool.NewDerivedHTTPRequest(ctx, http.MethodPost, url, n, open)
 					if err != nil {
 						return nil, err
@@ -1321,6 +1332,25 @@ func codexImageGenerationToolModelFromTools(tools ojson.Result) string {
 		}
 	}
 	return codexDefaultImageToolModel
+}
+
+var errCodexZstdNoBenefit = errors.New("zstd output did not shrink")
+
+// Stop appending when compression cannot help, but finish reading and closing
+// the encoder so a genuine error takes precedence over the plain fallback.
+type codexZstdBudget struct {
+	dst  io.Writer
+	left int64
+}
+
+func (w *codexZstdBudget) Write(p []byte) (int, error) {
+	if int64(len(p)) >= w.left {
+		w.left = 0
+		return len(p), nil
+	}
+	n, err := w.dst.Write(p)
+	w.left -= int64(n)
+	return n, err
 }
 
 // codexZstdFill compresses the spliced request body into the spool (codex upstream compression).

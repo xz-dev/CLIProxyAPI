@@ -3,6 +3,8 @@ package helps
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/bodyspool"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -37,44 +40,105 @@ func hasContentEncodingHeader(h http.Header) bool {
 	return false
 }
 
-// CompressClaudeRequest returns a gzip-compressed clone of req, or nil when
-// compression is disabled, not eligible, or does not shrink the payload.
-// Anthropic accepts only gzip; it answers zstd with 400 and br with 415.
-func CompressClaudeRequest(req *http.Request, body []byte, cfg *config.Config) *http.Request {
+var errGzipNoBenefit = fmt.Errorf("gzip output did not shrink: %w", io.ErrShortWrite)
+
+// Reject the first write that cannot beat the plain length, before publishing a segment.
+type gzipBudget struct {
+	dst  io.Writer
+	left int64
+}
+
+func (w *gzipBudget) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.left {
+		return 0, errGzipNoBenefit
+	}
+	n, err := w.dst.Write(p)
+	w.left -= int64(n)
+	return n, err
+}
+
+// io.Copy prefers write errors when a read returns both data and an error.
+// Never let the no-benefit cutoff hide a simultaneous spool read failure.
+type claudeGzipSource struct{ io.Reader }
+
+func (s claudeGzipSource) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		return 0, err
+	}
+	return n, err
+}
+
+func writeClaudeGzip(dst io.Writer, src io.Reader) error {
+	writer := claudeGzipWriterPool.Get().(*gzip.Writer)
+	writer.Reset(dst)
+	_, copyErr := io.Copy(writer, src)
+	closeErr := writer.Close()
+	writer.Reset(io.Discard)
+	claudeGzipWriterPool.Put(writer)
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
+// CompressClaudeRequest keeps the eligibility gate on the finalized skeleton,
+// but compresses the full signed request. A nil clone without error selects plain.
+func CompressClaudeRequest(req *http.Request, body []byte, cfg *config.Config) (*http.Request, error) {
 	if req == nil || cfg == nil || !cfg.Claude.UpstreamRequestCompression ||
 		!IsAnthropicUpstreamURL(req.URL) || len(body) < claudeGzipMinBytes ||
 		hasContentEncodingHeader(req.Header) {
-		return nil
+		return nil, nil
 	}
-	var compressed bytes.Buffer
-	writer, _ := claudeGzipWriterPool.Get().(*gzip.Writer)
-	if writer == nil {
-		writer = gzip.NewWriter(&compressed)
+	var n int64
+	var open func() io.Reader
+	if sp := bodyspool.SpoolFrom(req.Context()); sp.Has(body) {
+		plain, err := sp.Size(body)
+		if err != nil {
+			return nil, err
+		}
+		if plain != req.ContentLength {
+			return nil, &bodyspool.Error{Status: 500, Code: "spool_length_mismatch", Hop: bodyspool.Hop, Message: "spliced request length mismatch"}
+		}
+		n, open, err = sp.DeriveGzip(body, plain, func(dst io.Writer, src io.Reader) error {
+			return writeClaudeGzip(&gzipBudget{dst: dst, left: plain - 1}, claudeGzipSource{src})
+		})
+		// A joined rollback failure must never be mistaken for a clean no-benefit result.
+		if err == errGzipNoBenefit {
+			return nil, nil
+		}
+		if err != nil {
+			var refusal *bodyspool.Error
+			if errors.As(err, &refusal) {
+				return nil, err
+			}
+			return nil, &bodyspool.Error{Status: 500, Code: "spool_compression_failed", Hop: bodyspool.Hop, Message: "cannot prepare compressed request"}
+		}
 	} else {
-		writer.Reset(&compressed)
+		var compressed bytes.Buffer
+		if err := writeClaudeGzip(&compressed, bytes.NewReader(body)); err != nil {
+			return nil, err
+		}
+		if compressed.Len() >= len(body) {
+			return nil, nil
+		}
+		n = int64(compressed.Len())
+		open = func() io.Reader { return bytes.NewReader(compressed.Bytes()) }
 	}
-	_, errWrite := writer.Write(body)
-	errClose := writer.Close()
-	writer.Reset(io.Discard)
-	if errWrite != nil || errClose != nil {
-		return nil
+	clone := req.Clone(req.Context())
+	clone.ContentLength = n
+	clone.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(open()), nil }
+	clone.Body, _ = clone.GetBody()
+	if clone.Header == nil {
+		clone.Header = make(http.Header)
 	}
-	claudeGzipWriterPool.Put(writer)
-	compressedBytes := compressed.Bytes()
-	if len(compressedBytes) >= len(body) {
-		return nil
+	for key := range clone.Header {
+		if strings.EqualFold(key, "Content-Encoding") {
+			delete(clone.Header, key)
+		}
 	}
-	compressedReq := req.Clone(req.Context())
-	if compressedReq.Header == nil {
-		compressedReq.Header = make(http.Header)
-	}
-	compressedReq.ContentLength = int64(len(compressedBytes))
-	compressedReq.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(compressedBytes)), nil
-	}
-	compressedReq.Body, _ = compressedReq.GetBody()
-	compressedReq.Header.Set("Content-Encoding", "gzip")
-	return compressedReq
+	clone.Header.Set("Content-Encoding", "gzip")
+	return clone, nil
 }
 
 // errReader replays a read error after the bytes buffered before it.

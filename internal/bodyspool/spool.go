@@ -38,10 +38,13 @@ type Spool struct {
 	w       *spoolWriter
 	wbuf    []byte
 
-	deriveMu sync.Mutex
-	derived  []derived
-	tail     int64    // end of the file: blobs, then derived segments
-	digests  sync.Map // fragment -> PartDigest (session fingerprints)
+	diskLimit int64
+
+	deriveMu    sync.Mutex
+	rollbackErr error
+	derived     []derived
+	tail        int64    // end of the file: blobs, then derived segments
+	digests     sync.Map // fragment -> PartDigest (session fingerprints)
 }
 
 func newSpool(dir, nonce string, reserve int64, hop string) (*Spool, error) {

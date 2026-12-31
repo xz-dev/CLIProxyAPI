@@ -202,7 +202,7 @@ func TestClaudeRejectedRequestEncodingNonRetryPreservesFirstByteTTFT(t *testing.
 }
 
 func TestCompressClaudeRequestGates(t *testing.T) {
-	if CompressClaudeRequest(nil, bytes.Repeat([]byte("a"), claudeGzipMinBytes), &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}) != nil {
+	if clone, err := CompressClaudeRequest(nil, bytes.Repeat([]byte("a"), claudeGzipMinBytes), &config.Config{Claude: config.ClaudeConfig{UpstreamRequestCompression: true}}); clone != nil || err != nil {
 		t.Fatal("nil request must return nil")
 	}
 	for _, name := range []string{
@@ -250,7 +250,10 @@ func TestCompressClaudeRequestGates(t *testing.T) {
 			case "already-encoded-non-canonical":
 				req.Header["content-encoding"] = []string{"br"}
 			}
-			compressed := CompressClaudeRequest(req, body, cfg)
+			compressed, err := CompressClaudeRequest(req, body, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
 			wantCompressed := name == "enabled" || name == "at-min"
 			if !wantCompressed {
 				if compressed != nil {
@@ -301,5 +304,25 @@ func TestCompressClaudeRequestGates(t *testing.T) {
 				t.Fatalf("GetBody() replay mismatch: err=%v", errReplayRead)
 			}
 		})
+	}
+}
+
+type claudeGzipReadFailure struct{ err error }
+
+func (r claudeGzipReadFailure) Read(p []byte) (int, error) {
+	p[0] = 0
+	return 1, r.err
+}
+
+func TestClaudeGzipBoundedOutput396(t *testing.T) {
+	input := incompressibleTestPayload(claudeGzipMinBytes)
+	var dst bytes.Buffer
+	budget := &gzipBudget{dst: &dst, left: int64(len(input) - 1)}
+	if err := writeClaudeGzip(budget, bytes.NewReader(input)); err != errGzipNoBenefit || dst.Len() >= len(input) {
+		t.Fatal("non-shrinking output must abort before publication")
+	}
+	cut := errors.New("source failed")
+	if err := writeClaudeGzip(&gzipBudget{dst: io.Discard}, claudeGzipSource{claudeGzipReadFailure{cut}}); err != cut {
+		t.Fatal("source failure lost")
 	}
 }

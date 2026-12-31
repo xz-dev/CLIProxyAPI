@@ -2099,8 +2099,11 @@ func applyClaudeHeadersWithDeviceProfile(
 // beta sets diverged before.
 func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
+	compressedReq, err := helps.CompressClaudeRequest(req, body, cfg)
+	if err != nil {
+		return nil, err
+	}
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
-	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
 	if compressedReq == nil {
 		return client.Do(req)
 	}

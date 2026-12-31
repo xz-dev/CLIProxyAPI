@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 )
 
 // MarkerPrefix opens every marker: ~lrcblob:<32 hex nonce>:<8 hex index>~ (all ASCII outside the
@@ -44,7 +45,8 @@ func Ingest(r io.Reader, o Options) ([]byte, *Spool, error) {
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, nil, err
 	}
-	sc := &scanner{in: bufio.NewReaderSize(r, 64<<10), o: o, nonce: hex.EncodeToString(nonce[:])}
+	source := &io.LimitedReader{R: r, N: math.MaxInt64}
+	sc := &scanner{in: bufio.NewReaderSize(source, 64<<10), o: o, nonce: hex.EncodeToString(nonce[:])}
 	sc.guard = MarkerPrefix + sc.nonce
 	if o.Threshold <= 0 {
 		sc.o.Threshold = 64 << 10
@@ -56,6 +58,10 @@ func Ingest(r io.Reader, o Options) ([]byte, *Spool, error) {
 	if errRun != nil {
 		_ = sc.sp.Close()
 		return nil, nil, errRun
+	}
+	if sc.sp != nil {
+		// Charge blobs and all derived segments against twice the original ingress.
+		sc.sp.diskLimit = 2 * min(math.MaxInt64/2, math.MaxInt64-source.N)
 	}
 	return sc.out.Bytes(), sc.sp, nil
 }
