@@ -1,0 +1,113 @@
+name: CPA spool verification and candidate image
+on:
+  push:
+    branches: [ci-cpa-gateway-8143-release]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'xz-dev/CLIProxyAPI' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 16
+          persist-credentials: false
+      - name: Require a single workflow-only commit and test its parent
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^@ | wc -l)" -eq 1
+          test "$(git diff --name-status HEAD^ HEAD)" = $'A\t.github/workflows/cpa-gateway-8143-release.yml'
+          test "$(git rev-parse HEAD^)" = "8ff92f7e2a748925a039adbfe1adc5f57a3a7fcc"
+          echo "sha=$(git rev-parse HEAD^)" >> "$GITHUB_OUTPUT"
+          echo "Source: $(git rev-parse HEAD^)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify spool and compression regressions
+        shell: bash
+        run: |
+          git switch --detach HEAD^
+          go test -count=1 -json -run '^(TestDerivePartialFailureRollback|TestDeriveFreeFloorBeforeFill|TestDeriveGzipRollbackIdentity|TestRoundTripIsByteExact|TestDiskFloorIs507AndNeverMemory|TestDeriveCumulativeDiskLimit|TestDeriveCodecCache|TestClaudeSignedSpoolSendBoundary|TestClaudeSignedSpoolExecutorWire|TestCodexSpoolFloorRefusesBeforeDispatch|TestCodexSpoolChangedModelReplay|TestClaudeGzipSpoolRefusesBeforeAttempt396|TestCodexCompressionRunsOverSplice|TestCCHSigningHashesSplice|TestClaudeExecutorUpstreamCompressionRunsAfterPayloadConfig|TestCodexUpstreamCompression_ContentEncodingGuard|TestCodexUpstreamCompression_FinalPayload|TestClaudeUpstreamCompression_RejectionRetry|TestClaudeExecutorUpstreamCompressionAllPaths|TestClaudeExecutorUpstreamCompressionDefaultOffAndCustomBaseURL|TestCodexUpstreamCompression_Gates|TestCodexUpstreamCompression_ContentEncodingGuardMatrix|TestCodexExecutor_CompressionFallbackRetryLimit|TestCodexUpstreamCompression_EligibleCompressed|TestCodexUnusedZstdSegment|TestCompressClaudeRequestGates|TestClaudeRejectedRequestEncodingStatusesAndMessages|TestClaudeGzipBoundedOutput396|TestClaudeRejectedRequestEncodingKeepsTTFTUnset|TestClaudeRejectedRequestEncodingPreservesReadError|TestClaudeRejectedRequestEncodingNonRetryPreservesFirstByteTTFT)$' ./internal/bodyspool ./internal/runtime/executor ./internal/runtime/executor/helps | tee "$RUNNER_TEMP/spool.jsonl"
+          jq -es '([.[] | select(.Action=="pass")] | length)==117 and all(.[]; .Action!="skip")' "$RUNNER_TEMP/spool.jsonl"
+      - name: Test patched packages and native plugin host
+        id: suite
+        run: >-
+          go test -count=1
+          ./internal/bodyspool/ ./internal/config/ ./internal/util/ ./internal/api/...
+          ./sdk/api/handlers/... ./sdk/cliproxy/auth/ ./sdk/cliproxy/session/ ./sdk/cliproxy/usage/
+          ./internal/runtime/executor/... ./internal/pluginhost/
+
+      - name: Compile the server
+        if: ${{ !cancelled() && steps.suite.outcome != 'skipped' }}
+        run: go build -o "$RUNNER_TEMP/test-output" ./cmd/server
+
+      - name: Confirm verified source after tests
+        run: test "$(git rev-parse HEAD)" = "8ff92f7e2a748925a039adbfe1adc5f57a3a7fcc"
+
+  image:
+    if: github.ref == 'refs/heads/ci-cpa-gateway-8143-release'
+    needs: verify
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: ${{ needs.verify.outputs.source }}
+      IMAGE: ghcr.io/xz-dev/cli-proxy-api
+      IMAGE_TAG: ci-${{ needs.verify.outputs.source }}-gateway-8143
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.source }}
+          persist-credentials: false
+
+      - name: Require candidate to match the tested source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all --ignored)"
+          echo "BUILD_DATE=$(git show -s --format=%cI HEAD)" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish the tested candidate image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ env.IMAGE_TAG }}
+          build-args: |
+            VERSION=${{ env.IMAGE_TAG }}
+            COMMIT=${{ env.SOURCE_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/xz-dev/CLIProxyAPI
+            org.opencontainers.image.revision=${{ env.SOURCE_SHA }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
+
+      - name: Record immutable image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        shell: bash
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Source: %s\nImage: %s@%s\n' "$SOURCE_SHA" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
