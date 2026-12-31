@@ -188,7 +188,8 @@ func SpoolFrom(ctx context.Context) *Spool { return FromContext(ctx).Spool() }
 // CheckSendable fails closed (D2: markers never leave the hop) with the explicit 500
 // marker_unresolved when body carries a marker that the request's spool will not splice: a marker
 // of a live spool other than the request's own, or, while the switch is on for the request, any
-// marker-shaped token that is not the request's own. Every send path calls it before writing.
+// marker-shaped token that is not the request's own. A standalone inactive ID
+// in prose is not a marker. Every send path calls this before writing.
 func CheckSendable(ctx context.Context, body []byte) error {
 	prefix := []byte(MarkerPrefix)
 	if !bytes.Contains(body, prefix) {
@@ -210,11 +211,26 @@ func CheckSendable(ctx context.Context, body []byte) error {
 		if own && nonce == sp.nonce {
 			continue // resolved by the splice reader (which validates the index)
 		}
-		if _, live := registry.Load(nonce); live || req != nil {
+		_, live := registry.Load(nonce)
+		if !live && req != nil && req.Covered && sp == nil && plainIdentifierTail(rest[nonceHex:]) {
+			continue
+		}
+		if live || req != nil {
 			return &Error{Status: 500, Code: "marker_unresolved", Hop: Hop,
 				Message: "request body carries a spool marker that this request's spool cannot resolve; nothing was sent upstream"}
 		}
 	}
+}
+
+// A delimited identifier is plain text, not an indexed marker. Reject
+// ambiguous truncation and a damaged ':' followed by an index or suffix.
+func plainIdentifierTail(tail []byte) bool {
+	if len(tail) < 2 || tail[0] != ' ' {
+		return false
+	}
+	word := bytes.TrimLeft(tail, " ")
+	end := bytes.IndexAny(word, " \"\t\r\n")
+	return end > 0 && !bytes.ContainsAny(word[:end], ":~\\") && !isHex(word[:end])
 }
 
 func isHex(b []byte) bool {
